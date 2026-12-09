@@ -17,6 +17,8 @@ import androidx.activity.result.ActivityResult
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
 import app.tauri.plugin.JSObject
+import app.tauri.plugin.JSArray
+import android.webkit.WebView
 import app.tauri.PermissionState
 import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
@@ -60,10 +62,41 @@ class OperationArgs {
 @InvokeArg
 class SecretArgs { var name: String = ""; var value: String = "" }
 @InvokeArg
-class UploadServiceArgs { var count: Int = 0; var current: Long = 0; var total: Long = 0 }
+class UploadServiceArgs { var count: Int = 0; var current: Long = 0; var total: Long = 0; var offline: Int = 0; var retrying: Int = 0 }
 
 @TauriPlugin(permissions = [Permission(strings = [Manifest.permission.RECORD_AUDIO], alias = "microphone"), Permission(strings = [Manifest.permission.POST_NOTIFICATIONS], alias = "notifications")])
 class RecordingPlugin(private val activity: Activity) : Plugin(activity) {
+    // Audio shared from another app: the launch Intent on a cold start (load),
+    // onNewIntent while running (MainActivity is singleTask), and onResume for an
+    // Activity created again in a live process: the plugin is loaded once per
+    // process, so neither load() nor the constructor's Activity sees that one.
+    // Each share Intent is marked when handled, so seeing it again is harmless.
+    override fun load(webView: WebView) {
+        super.load(webView)
+        SharedAudio.cleanUp(activity.applicationContext)
+        // load() may arrive off the main thread; the saved-state registry is main-thread only.
+        activity.runOnUiThread { receiveShare(activity) }
+    }
+    override fun onNewIntent(intent: Intent) { SharedAudio.handle(activity.applicationContext, intent) }
+    override fun onResume(activity: AppCompatActivity) { receiveShare(activity) }
+    private fun receiveShare(current: Activity) {
+        try {
+            val compat = current as? AppCompatActivity
+            if (compat != null && !SharedAudio.rememberAcrossRecreation(compat)) return
+            SharedAudio.handle(current.applicationContext, current.intent)
+        } catch (failure: Exception) { Log.e("HearfolioShare", "Shared audio was not received", failure) }
+    }
+    @Command fun takeSharedAudio(invoke: Invoke) {
+        val (items, copying, errors) = try { SharedAudio.take(activity.applicationContext) } catch (_: Exception) { Triple(emptyList<SharedAudio.Item>(), 0, listOf("errors.audioRead")) }
+        val files = JSArray(); items.forEach { files.put(JSObject().put("path", it.path).put("name", it.name)) }
+        val failed = JSArray(); errors.forEach { failed.put(it) }
+        invoke.resolve(JSObject().put("files", files).put("copying", copying).put("errors", failed))
+    }
+    @Command fun releaseSharedAudio(invoke: Invoke) {
+        val path = invoke.parseArgs(StartArgs::class.java).path
+        try { SharedAudio.release(activity.applicationContext, path) } catch (_: Exception) {}
+        invoke.resolve()
+    }
     private fun secretName(name: String) = name.takeIf { it.isNotEmpty() && it.length <= 80 && it.all { c -> c.isLetterOrDigit() || c == '-' } }
     @Command fun secretPut(invoke: Invoke) {
         val args = invoke.parseArgs(SecretArgs::class.java); val name = secretName(args.name)
@@ -82,7 +115,7 @@ class RecordingPlugin(private val activity: Activity) : Plugin(activity) {
     }
     @Command fun uploadService(invoke: Invoke) {
         val args = invoke.parseArgs(UploadServiceArgs::class.java)
-        UploadService.update(activity.applicationContext, args.count, args.current, args.total)
+        UploadService.update(activity.applicationContext, args.count, args.current, args.total, args.offline, args.retrying)
         invoke.resolve()
     }
     private var player: MediaPlayer? = null

@@ -9,6 +9,17 @@
  *   reaches it before it is confirmed.
  */
 export type PacerMode='reveal'|'predict';
+/**
+ * Percent done for a stage that reports `current` of `total` steps, or null
+ * when the stage has no measurable progress. A single step (0 of 1, sent each
+ * second while one long step runs) has nothing to show between its start and
+ * its end: predicted as a percentage it crept to 92 and froze at "91%". Such
+ * stages show their name, an indeterminate bar and the elapsed time instead.
+ */
+export function stepPercent(current:number,total:number):number|null {
+  if(!Number.isFinite(current)||!Number.isFinite(total)||total<=1)return null;
+  return Math.max(0,Math.min(100,current/total*100));
+}
 const EARLY_INTERVAL=1600, FLUSH_MS=700, PREDICT_SHARE=.92;
 
 export class Pacer {

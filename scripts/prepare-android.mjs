@@ -24,6 +24,20 @@ manifest=manifest.replace(/<activity\b[^>]*android:name="[^"]*\.MainActivity"[^>
   const pattern=/android:launchMode="[^"]*"/;
   return pattern.test(tag)?tag.replace(pattern,'android:launchMode="singleTask"'):tag.replace(/>$/,' android:launchMode="singleTask">');
 });
+// Audio shared from other apps (voice notes, recordings) opens in the running
+// app; the plugin copies the stream and the interface imports it. Audio types
+// only: offering Hearfolio for every gallery video would copy whole videos into
+// private storage twice; audio-only MP4 arrives as audio/mp4 anyway.
+const shareActions=['android.intent.action.SEND','android.intent.action.SEND_MULTIPLE'];
+const shareFilter=action=>`<intent-filter><action android:name="${action}"/><category android:name="android.intent.category.DEFAULT"/><data android:mimeType="audio/*"/><data android:mimeType="application/ogg"/></intent-filter>`;
+const hasAction=(body,action)=>body.includes(`<action android:name="${action}"/>`);
+manifest=manifest.replace(/(<activity\b[^>]*android:name="[^"]*\.MainActivity"[^>]*>)([\s\S]*?)(<\/activity>)/,(_,open,body,close)=>{
+  // Share filters are rewritten, so a project prepared by an older version gets the current types.
+  body=body.replace(/<intent-filter>(?:(?!<\/intent-filter>)[\s\S])*?android\.intent\.action\.SEND(?:_MULTIPLE)?"(?:(?!<\/intent-filter>)[\s\S])*<\/intent-filter>/g,'');
+  for(const action of shareActions)if(!hasAction(body,action))body+=shareFilter(action);
+  return open+body+close;
+});
+if(!shareActions.every(action=>hasAction(manifest,action)))throw new Error('Android manifest must let MainActivity receive shared audio');
 await mkdir(resources,{recursive:true});
 await cp(path.join(root,'src-tauri/icons/android'),resources,{recursive:true});
 await writeFile(manifestPath,manifest);

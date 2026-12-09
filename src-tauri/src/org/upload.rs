@@ -137,6 +137,12 @@ impl Job {
     pub fn active(&self) -> bool {
         !matches!(self.phase, Phase::Done | Phase::Failed)
     }
+    /// Not sending right now: offline, or backing off after a failed attempt.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn waiting(&self, now: u64) -> bool {
+        self.active()
+            && (self.waiting_network || (self.error.is_some() && self.next_attempt_at > now))
+    }
     pub fn missing_parts(&self) -> Vec<u32> {
         self.multipart
             .as_ref()
@@ -356,6 +362,23 @@ mod tests {
             part_size: 8,
             parts_count: 3,
         })
+    }
+
+    #[test]
+    fn a_failed_attempt_reads_as_waiting_until_its_retry_and_progress_clears_it() {
+        let mut job = sample(20);
+        assert!(!job.waiting(0));
+        apply(
+            &mut job,
+            Step::Failed(Failure::Transient("errors.orgServer".into())),
+            1_000,
+        );
+        assert!(job.waiting(1_000));
+        assert!(!job.waiting(job.next_attempt_at));
+        apply(&mut job, Step::Failed(Failure::Offline), 2_000);
+        assert!(job.waiting(u64::MAX));
+        apply(&mut job, Step::SingleUploaded, 3_000);
+        assert!(!job.waiting(3_000));
     }
 
     #[test]

@@ -99,6 +99,40 @@ static NATIVE_LIFECYCLE: Mutex<()> = Mutex::new(());
 
 static FINISHED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
+// A stopped native recording the interface is importing right now, and since
+// when. Recovery leaves it alone only for a while: if the WebView dies between
+// stop and import, the claim expires and recovery archives the audio itself.
+#[cfg(any(target_os = "android", test))]
+static FOREGROUND: LazyLock<Mutex<std::collections::HashMap<PathBuf, std::time::Instant>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+#[cfg(any(target_os = "android", test))]
+const FOREGROUND_GRACE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+#[cfg(any(target_os = "android", test))]
+fn claim_foreground(path: &Path) {
+    if let Ok(mut claims) = FOREGROUND.lock() {
+        claims.insert(path.to_path_buf(), std::time::Instant::now());
+    }
+}
+#[cfg(any(target_os = "android", test))]
+fn claim_alive(claimed: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    claimed.is_some_and(|at| now.saturating_duration_since(at) < FOREGROUND_GRACE)
+}
+#[cfg(any(target_os = "android", test))]
+fn foreground_owned(path: &Path) -> bool {
+    let now = std::time::Instant::now();
+    let Ok(mut claims) = FOREGROUND.lock() else {
+        return false;
+    };
+    claims.retain(|_, at| claim_alive(Some(*at), now));
+    claim_alive(claims.get(path).copied(), now)
+}
+#[cfg(any(target_os = "android", test))]
+fn release_foreground(path: &Path) {
+    if let Ok(mut claims) = FOREGROUND.lock() {
+        claims.remove(path);
+    }
+}
+
 fn create_writer(path: &Path, sample_rate: u32) -> Result<Writer, String> {
     if !(8000..=192000).contains(&sample_rate) {
         return Err("errors.recordingStart".into());
@@ -720,6 +754,9 @@ pub async fn stop_audio_recording(app: tauri::AppHandle) -> Result<AudioSelectio
             .lock()
             .map_err(|_| "errors.recordingStop")?
             .insert(path.clone());
+        // The interface imports it next; recovery waits for that (see FOREGROUND).
+        #[cfg(target_os = "android")]
+        claim_foreground(&path);
         Ok(AudioSelection {
             name: Some(recording_name(&path)),
             path: path.to_string_lossy().into_owned(),
@@ -1159,10 +1196,28 @@ pub async fn recording_activity_snapshot(
                 // Keep returning the authoritative snapshot while it finishes.
                 if let (Ok(_job),Some(path))=(JobGuard::acquire("import"),terminal_path) {
                     if let Some(file)=validated_native_path(&path,&crate::base()?.join("temp")) {
-                        FINISHED.lock().map_err(|_|"errors.recordingStop")?.insert(file.clone());
-                        let payload=archive_native_recording(&app,&file,status["error"].as_str(),&status["stateRevision"]);
-                        let success=payload["entry"].is_object();store_recording_result(&payload);
-                        if success { native_call::<()>(&app,"acknowledgeRecording",serde_json::json!({"path":file}))?;status["state"]=serde_json::json!("idle"); }
+                        match recovery_action(file.exists(),foreground_owned(&file)) {
+                            // Nothing is left to recover: a foreground import archived the
+                            // audio (an organization upload may since have taken it out of
+                            // local history) or the user discarded it. Archiving the missing
+                            // file again failed on every poll and was never acknowledged.
+                            Recovery::Acknowledge => {
+                                if native_call::<()>(&app,"acknowledgeRecording",serde_json::json!({"path":path})).is_ok() { status["state"]=serde_json::json!("idle"); }
+                            }
+                            // A foreground stop owns this file for a few minutes: the interface
+                            // imports it. A failed import releases the service (the audio stays
+                            // among unprocessed records); a claim nobody settles expires.
+                            Recovery::Foreground => {}
+                            Recovery::Archive => {
+                                FINISHED.lock().map_err(|_|"errors.recordingStop")?.insert(file.clone());
+                                // A failed attempt is shown with the audio to save again; it is
+                                // not repeated on every poll, only after the claim expires.
+                                claim_foreground(&file);
+                                let payload=archive_native_recording(&app,&file,status["error"].as_str(),&status["stateRevision"]);
+                                let success=payload["entry"].is_object();store_recording_result(&payload);
+                                if success { native_call::<()>(&app,"acknowledgeRecording",serde_json::json!({"path":file}))?;status["state"]=serde_json::json!("idle"); }
+                            }
+                        }
                     }
                 }
             }
@@ -1174,6 +1229,59 @@ pub async fn recording_activity_snapshot(
         #[cfg(not(target_os="android"))]
         {let _=app; Ok(serde_json::json!({"state":"idle"}))}
     }).await.map_err(|_| "errors.operationFailed".to_owned())?
+}
+
+/// What a poll does with a `finished` native recording that no session owns.
+#[cfg(any(target_os = "android", test))]
+#[derive(Debug, PartialEq, Eq)]
+enum Recovery {
+    Acknowledge,
+    Foreground,
+    Archive,
+}
+#[cfg(any(target_os = "android", test))]
+fn recovery_action(exists: bool, foreground: bool) -> Recovery {
+    if !exists {
+        Recovery::Acknowledge
+    } else if foreground {
+        Recovery::Foreground
+    } else {
+        Recovery::Archive
+    }
+}
+
+/// The interface's import of a stopped native recording ended. The service
+/// keeps a stopped recording `finished` until Rust says so; without this the
+/// next poll found it again and re-archived it. Either way the service may
+/// forget it: on success the archive holds the audio, on failure the file stays
+/// in temp and Archive lists it among unprocessed records (retry, export,
+/// delete) instead of recovery retrying it behind the user's back.
+#[cfg(target_os = "android")]
+pub(crate) fn settle_foreground_import(app: &tauri::AppHandle, source: &Path) {
+    if native_recording_id(source).is_none() {
+        return;
+    }
+    release_foreground(source);
+    let Ok(_lifecycle) = NATIVE_LIFECYCLE.lock() else {
+        return;
+    };
+    let Ok(status) =
+        native_call::<serde_json::Value>(app, "recordingStatus", serde_json::json!({}))
+    else {
+        return;
+    };
+    let ours = status["path"]
+        .as_str()
+        .filter(|path| Path::new(path).file_name() == source.file_name());
+    if status["state"] == "finished" && status["quick"] != true {
+        if let Some(path) = ours {
+            let _ = native_call::<()>(
+                app,
+                "acknowledgeRecording",
+                serde_json::json!({"path":path}),
+            );
+        }
+    }
 }
 
 // A stable private filename makes import idempotent if the process exits after
@@ -1272,6 +1380,28 @@ pub async fn import_quick_recordings(
 #[cfg(test)]
 mod quick_tests {
     use super::*;
+    #[test]
+    fn finished_recording_is_archived_once_and_never_retried_after_it_is_gone() {
+        // Imported (or moved to an organization upload) and discarded audio is gone: acknowledge.
+        assert_eq!(recovery_action(false, true), Recovery::Acknowledge);
+        assert_eq!(recovery_action(false, false), Recovery::Acknowledge);
+        // A foreground stop owns it until its import ends.
+        assert_eq!(recovery_action(true, true), Recovery::Foreground);
+        // Left behind by a previous process: recover it.
+        assert_eq!(recovery_action(true, false), Recovery::Archive);
+    }
+    #[test]
+    fn a_foreground_claim_expires_when_nobody_settles_it() {
+        let now = std::time::Instant::now();
+        assert!(claim_alive(Some(now), now));
+        assert!(!claim_alive(None, now));
+        assert!(!claim_alive(Some(now), now + FOREGROUND_GRACE));
+        let path = PathBuf::from("/tmp/hearfolio-claim-test.wav");
+        claim_foreground(&path);
+        assert!(foreground_owned(&path));
+        release_foreground(&path);
+        assert!(!foreground_owned(&path));
+    }
     #[test]
     fn quick_recording_ids_survive_retries_and_reject_unfinished_or_foreign_files() {
         let uuid = uuid::Uuid::new_v4();

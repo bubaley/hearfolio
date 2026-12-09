@@ -65,6 +65,9 @@
 :root[data-theme='dark'] .org-tag.tag-purple { background: #2a2140; color: #b9a2f0; } :root[data-theme='dark'] .org-tag.tag-red { background: #3a1f1d; color: #ff9a90; }
 :root[data-theme='dark'] .org-tag.tag-orange { background: #3a2817; color: #f0a56a; } :root[data-theme='dark'] .org-tag.tag-yellow { background: #332c12; color: #dcc061; }
 :root[data-theme='dark'] .org-tag.tag-pink { background: #3a1e2c; color: #f09ac0; } :root[data-theme='dark'] .org-tag.tag-brown { background: #2e2620; color: #c9a688; }
+.org-participants { margin-top: 8px; font-size: 13px; line-height: 1.45; color: var(--text); overflow-wrap: anywhere; }
+.org-participants-label { color: var(--muted); }
+.org-participants small { font-size: inherit; }
 .org-status-card { margin: 0 var(--gutter) 12px; padding: 12px 14px; border-radius: var(--radius-m); background: var(--subtle); display: grid; gap: 6px; flex: none; }
 .org-status-card.tone-progress { background: var(--work-soft); }
 .org-status-card.tone-error { background: var(--live-soft); }

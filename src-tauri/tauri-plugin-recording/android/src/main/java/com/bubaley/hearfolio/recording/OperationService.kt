@@ -40,6 +40,14 @@ class OperationService : Service() {
         fun isCancelled(id: String) = job != id || cancelled || instance == null
     }
     private var resources: OperationResources? = null
+    // The newest start this instance received, the job this instance began and
+    // the job whose run it already finished. stopSelf(startId) keeps the service
+    // when the next operation's BEGIN is already queued. CANCEL and onDestroy
+    // compare against `ownJob`, never the shared static `job`, so they only ever
+    // touch a run this instance itself started and has not finished.
+    private var lastStartId = 0
+    private var ownJob: String? = null
+    private var finishedJob: String? = null
     private val handler = Handler(Looper.getMainLooper())
     private var kind = "transcribe"
     private var startedAt = 0L
@@ -50,7 +58,7 @@ class OperationService : Service() {
         override fun run() {
             try {
                 val snapshot=JSONObject(requireNotNull(snapshotFile).readText())
-                if(snapshot.optString("id") == job) {
+                if(snapshot.optString("id") == ownJob) {
                     val state=snapshot.optString("state")
                     if(state != "running") { finish(state);return }
                     if(snapshot.optString("error") == "errors.operationCancelled") { cancelled=true;error="errors.operationCancelled";persistControl() }
@@ -132,13 +140,20 @@ class OperationService : Service() {
     }
     @Suppress("DEPRECATION")
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if(intent == null) { stopSelf(); return START_NOT_STICKY }
-        val id = intent.getStringExtra("id") ?: run { stopSelf(); return START_NOT_STICKY }
-        if(intent.action == CANCEL) { if(id == job) { cancelled = true; error = "errors.operationCancelled"; persistControl(); update("cancelling",0,0) }; return START_NOT_STICKY }
+        lastStartId = startId
+        if(intent == null) { stopSelf(startId); return START_NOT_STICKY }
+        val id = intent.getStringExtra("id") ?: run { stopSelf(startId); return START_NOT_STICKY }
+        if(intent.action == CANCEL) {
+            val own = ownJob
+            if(own != null && id == own && finishedJob != own && job == own) { cancelled = true; error = "errors.operationCancelled"; persistControl(); update("cancelling",0,0) }
+            // A late tap on an ended run's notification must not keep an idle service.
+            else if(own == null || finishedJob == own) stopSelf(startId)
+            return START_NOT_STICKY
+        }
         if(intent.action != BEGIN) return START_NOT_STICKY
         try {
             releaseLocks()
-            job = id; cancelled = false; error = null; lastProgress = null; startedAt = System.currentTimeMillis()
+            job = id; ownJob = id; finishedJob = null; cancelled = false; error = null; lastProgress = null; startedAt = System.currentTimeMillis()
             kind = intent.getStringExtra("kind") ?: "transcribe"
             snapshotFile=privateStateFile(intent.getStringExtra("snapshotPath"));controlFile=privateStateFile(intent.getStringExtra("controlPath"));persistControl()
             if(Build.VERSION.SDK_INT >= 29) startForeground(NOTIFICATION,notification(),ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
@@ -159,7 +174,7 @@ class OperationService : Service() {
             armStall()
             handler.post(poll)
             resolveReady(id, null)
-        } catch(_: Exception) { error = "errors.operationBackgroundUnavailable"; cancelled = true; resolveReady(id, error); stopSelf() }
+        } catch(_: Exception) { error = "errors.operationBackgroundUnavailable"; cancelled = true; finishedJob = id; resolveReady(id, error); stopSelf(startId) }
         return START_NOT_STICKY
     }
     fun update(stage: String, current: Long, total: Long) {
@@ -168,14 +183,24 @@ class OperationService : Service() {
     fun finish(success: Boolean) = finish(if(success) "finished" else "error")
     // `state` is the terminal snapshot state written by Rust.
     fun finish(state: String) {
+        finishedJob = ownJob
         stopForeground(STOP_FOREGROUND_REMOVE)
         val shown = if(state == "cancelled" || (state != "finished" && error == "errors.operationCancelled")) "cancelled" else state
         getSystemService(NotificationManager::class.java).notify(NOTIFICATION,notification(shown,ongoing=false))
-        releaseLocks(); stopSelf()
+        releaseLocks(); stopSelf(lastStartId)
     }
     private fun abort(reason: String) { cancelled = true; error = reason; try { persistControl() } finally { finish("error") } }
     private fun releaseLocks() { handler.removeCallbacks(deadline); handler.removeCallbacks(stall); handler.removeCallbacks(poll); resources?.close(); resources = null }
     override fun onTimeout(startId: Int, fgsType: Int) { abort("errors.operationTimeout") }
-    override fun onDestroy() { releaseLocks(); cancelled = true; if(error == null) error = "errors.operationInterrupted"; try { persistControl() } catch(_:Exception) {}; instance = null; super.onDestroy() }
+    override fun onDestroy() {
+        releaseLocks()
+        // Only a run this instance still owned was interrupted. The destroy that
+        // follows a finished run used to stamp `cancelled` with the shared static
+        // state, and a next run that had begun meanwhile then read as failed.
+        val own = ownJob
+        if(own != null && finishedJob != own && job == own) { cancelled = true; if(error == null) error = "errors.operationInterrupted"; try { persistControl() } catch(_:Exception) {} }
+        if(instance === this) instance = null
+        super.onDestroy()
+    }
     override fun onBind(intent: Intent?): IBinder? = null
 }

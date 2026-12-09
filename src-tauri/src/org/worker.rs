@@ -831,12 +831,19 @@ fn android_service(_jobs: &[Job]) {
         let (sent, total) = active.iter().fold((0, 0), |(sent, total), job| {
             (sent + job.confirmed_bytes(), total + job.size)
         });
+        // The notification says when nothing is moving instead of a frozen percentage.
+        let now = super::now_ms();
+        let offline = active.iter().filter(|job| job.waiting_network).count();
+        let retrying = active
+            .iter()
+            .filter(|job| !job.waiting_network && job.waiting(now))
+            .count();
         if let Some(app) = super::APP.get() {
             let _ = app
                 .state::<tauri_plugin_recording::Recording<tauri::Wry>>()
                 .invoke::<Value>(
                     "uploadService",
-                    json!({"count": active.len(), "current": sent, "total": total}),
+                    json!({"count": active.len(), "current": sent, "total": total, "offline": offline, "retrying": retrying}),
                 );
         }
     }

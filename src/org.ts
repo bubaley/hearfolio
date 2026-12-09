@@ -16,6 +16,9 @@ type Organization={id:string;name:string;key:string;role:string};
 export type Connection={id:string;server:string;serverName:string;serverVersion:string;user:{id:string;email:string;name:string};organizations:Organization[];createdAt:number;secure:boolean;needsReauth:boolean};
 export type Destination={connectionId:string;organizationId:string;projectId:string|null;visibility:'organization'|'personal'};
 type OrgState={connections:Connection[];settings:{destination:Destination|null;retentionDays:number|null};uploads:UploadView[];cache:{files:number;bytes:number}};
+type Participant={id:string;name:string;user_id?:string|null;is_external?:boolean};
+// `participants` is an additive v1 field; older servers omit it.
+const participantsOf=(item:CloudRecording|null|undefined):Participant[]=>{const list=(item as (CloudRecording&{participants?:Participant[]|null})|null|undefined)?.participants;return Array.isArray(list)?list.filter(person=>person&&typeof person.name==='string'&&person.name.trim()):[];};
 type Project={id:string;name:string;emoji?:string|null;is_private?:boolean};
 type Result={id:string;title:string;status:string;content:string;model?:string;error_message?:string|null;updated_at?:string};
 type Detail={recording:CloudRecording;results:Result[]|null;audioCached:boolean;offline:string|null};
@@ -90,9 +93,9 @@ let previewItems:CloudRecording[]=[];
 function previewFixture():OrgState {
   const now=Date.now(),iso=(ms:number)=>new Date(ms).toISOString();
   const connection:Connection={id:'conn-demo',server:'https://cloud.example.com',serverName:'Hearfolio',serverVersion:'1.0.0',user:{id:'u1',email:'anna@example.com',name:'Анна'},organizations:[{id:'org-1',name:'Acme',key:'acme',role:'admin'},{id:'org-2',name:'Studio',key:'studio',role:'member'}],createdAt:now,secure:true,needsReauth:false};
-  const items:CloudRecording[]=[
+  const items:(CloudRecording&{participants?:Participant[]})[]=[
     {id:'r1',title:'Планёрка по релизу',recorded_at:iso(now-3600_000),duration_ms:1840_000,status:'transcribing',segments_done:3,segments_total:8,project:{id:'p1',name:'Релиз 2.0',emoji:'🚀'},tags:[{id:'t1',name:'встреча',color:'blue'}],visibility:'organization',transcript_words:0},
-    {id:'r2',title:'Интервью с клиентом',recorded_at:iso(now-86400_000),duration_ms:2710_000,status:'transcribed',project:null,tags:[{id:'t2',name:'клиенты',color:'green'},{id:'t3',name:'исследование',color:'purple'}],visibility:'personal',transcript_words:4120,results_count:1,transcript_text:'Добрый день. Расскажите, как вы сейчас ведёте заметки после встреч?\n\nСейчас мы записываем на телефон, а потом кто-то вручную расшифровывает — это занимает полдня.',speaker_names:{'0:a':'Анна'},transcript_segments:Array.from({length:24},(_,n)=>({start_ms:n*5000,end_ms:n*5000+4800,speaker:n%4<2?'0:a':'0:b',text:n%4<2?'Расскажите, как вы сейчас ведёте заметки после встреч?':'Сейчас мы записываем на телефон, а потом кто-то вручную расшифровывает — это занимает полдня.'}))},
+    {id:'r2',title:'Интервью с клиентом',recorded_at:iso(now-86400_000),duration_ms:2710_000,status:'transcribed',project:null,tags:[{id:'t2',name:'клиенты',color:'green'},{id:'t3',name:'исследование',color:'purple'}],participants:[{id:'pp1',name:'Анна',user_id:'u1',is_external:false},{id:'pp2',name:'Олег Смирнов',user_id:null,is_external:true}],visibility:'personal',transcript_words:4120,results_count:1,transcript_text:'Добрый день. Расскажите, как вы сейчас ведёте заметки после встреч?\n\nСейчас мы записываем на телефон, а потом кто-то вручную расшифровывает — это занимает полдня.',speaker_names:{'0:a':'Анна'},transcript_segments:Array.from({length:24},(_,n)=>({start_ms:n*5000,end_ms:n*5000+4800,speaker:n%4<2?'0:a':'0:b',text:n%4<2?'Расскажите, как вы сейчас ведёте заметки после встреч?':'Сейчас мы записываем на телефон, а потом кто-то вручную расшифровывает — это занимает полдня.'}))},
     {id:'r3',title:'Созвон с подрядчиком',recorded_at:iso(now-3*86400_000),duration_ms:600_000,status:'failed',error_message:'Модель не ответила. Повторите.',visibility:'organization',transcript_words:0},
   ];
   previewItems=items;
@@ -238,7 +241,7 @@ function rows():Row[] {
 export function cloudListHtml():string {
   const current=cloudSource();if(!current)return '';
   const library=libraries.get(libraryKey(current.connectionId,current.organizationId));
-  const query=ctx.searchText().toLocaleLowerCase(),all=rows(),list=query?all.filter(row=>row.title.toLocaleLowerCase().includes(query)):all;
+  const query=ctx.searchText().toLocaleLowerCase(),all=rows(),list=query?all.filter(row=>row.title.toLocaleLowerCase().includes(query)||participantsOf(row.item).some(person=>person.name.toLocaleLowerCase().includes(query))):all;
   const {connection}=organization(current.connectionId,current.organizationId);
   const reauth=connection?.needsReauth?`<div class="org-inline-alert" role="alert">${icon('alert')}<span>${say('Доступ к организации истёк.','Access to the organization expired.')}</span><button type="button" class="text-button" data-org-reauth="${esc(connection.id)}">${say('Войти','Sign in')}</button></div>`:'';
   const offline=library?.error?`<div class="org-inline-note">${esc(library.error)}</div>`:'';
@@ -331,13 +334,15 @@ export function cloudDetailHtml():string {
   const recordedAt=recording?Date.parse(recording.recorded_at||''):upload?.recordedAt||0;
   const meta=[dateLabel(recordedAt),timeLabel(recording?.duration_ms??upload?.durationMs??null),org?.name||'',recording?.project?`${recording.project.emoji||''} ${recording.project.name}`.trim():'',(recording?.visibility||upload?.visibility)==='personal'?say('Личная','Personal'):say('Общая','Shared')].filter(Boolean);
   const tags=recording?.tags?.length?`<div class="org-tags">${recording.tags.map(tag=>`<span class="org-tag tag-${esc(tag.color)}">${esc(tag.name)}</span>`).join('')}</div>`:'';
+  const people=participantsOf(recording);
+  const participants=people.length?`<div class="org-participants"><span class="org-participants-label">${say('Участники','Participants')}:</span> ${people.map(person=>`<span>${esc(person.name.trim())}${person.is_external?`<small class="org-muted"> · ${say('внешний','external')}</small>`:''}</span>`).join(', ')}</div>`:'';
   let banner='';
   if(status&&status.tone!=='done'){
     const actions=pendingUpload?.phase==='failed'
       ?`${owner?.needsReauth?`<button type="button" class="primary" data-org-reauth="${esc(owner.id)}">${say('Войти снова','Sign in again')}</button>`:status.action==='retry-upload'?`<button type="button" class="primary" data-org-retry-upload="${esc(pendingUpload.clientId)}">${icon('history')}<span>${say('Повторить','Retry')}</span></button>`:''}<button type="button" class="secondary" data-org-keep-local="${esc(pendingUpload.clientId)}">${say(pendingUpload.localRecordId?'Отменить копирование':'Сохранить на устройстве',pendingUpload.localRecordId?'Cancel copy':'Keep on device')}</button>`
       :pendingUpload?`${status.action==='retry-upload'?`<button type="button" class="primary" data-org-retry-upload="${esc(pendingUpload.clientId)}">${icon('history')}<span>${say('Повторить сейчас','Retry now')}</span></button>`:''}<button type="button" class="text-button danger" data-org-cancel-upload="${esc(pendingUpload.clientId)}">${say('Отменить','Cancel')}</button>`
       :status.action==='retry-transcription'?`<button type="button" class="primary" id="org-retry-transcription">${icon('history')}<span>${say('Повторить','Retry')}</span></button>`:'';
-    const explanation=pendingUpload?.phase==='failed'||pendingUpload?.error==='errors.orgStorageRejected'?orgErrorText(pendingUpload.error||''):pendingUpload?.waitingNetwork?say('Загрузка продолжится, как только появится сеть. Аудио в безопасности на устройстве.','The upload resumes as soon as you are online. The audio is safe on this device.'):pendingUpload?say('Можно продолжать работу — загрузка идёт в фоне.','Keep working — the upload continues in the background.'):recording?.status==='failed'?(recording.error_message||''):recording?.status==='transcribing'||recording?.status==='queued'?say('Сервер расшифровывает запись. Текст появится здесь.','The server is transcribing. Text will appear here.'):'';
+    const explanation=pendingUpload?.phase==='failed'||pendingUpload?.error==='errors.orgStorageRejected'?orgErrorText(pendingUpload.error||''):pendingUpload?.waitingNetwork?say('Загрузка продолжится, как только появится сеть. Аудио в безопасности на устройстве.','The upload resumes as soon as you are online. The audio is safe on this device.'):pendingUpload?.error?say('Последняя попытка не удалась — повторим автоматически. Аудио в безопасности на устройстве.','The last attempt failed — it will be retried automatically. The audio is safe on this device.'):pendingUpload?say('Можно продолжать работу — загрузка идёт в фоне.','Keep working — the upload continues in the background.'):recording?.status==='failed'?(recording.error_message||''):recording?.status==='transcribing'||recording?.status==='queued'?say('Сервер расшифровывает запись. Текст появится здесь.','The server is transcribing. Text will appear here.'):'';
     banner=`<div class="org-status-card tone-${status.tone}" role="status"><div class="org-status-line"><strong ${pendingUpload?`data-upload-status="${esc(pendingUpload.clientId)}"`:''}>${esc(status.label)}</strong>${status.percent!==null?`<span class="org-status-bar"><i ${pendingUpload?`data-upload-bar="${esc(pendingUpload.clientId)}"`:''} style="width:${status.percent}%"></i></span>`:''}</div>${explanation?`<p>${esc(explanation)}</p>`:''}${actions?`<div class="org-status-actions">${actions}</div>`:''}</div>`;
   }
   const transcript=recording?.transcript_text||'';
@@ -352,7 +357,7 @@ export function cloudDetailHtml():string {
     :transcript?`<article class="transcript" lang="${esc(recording.language||currentLanguage())}">${esc(transcript)}</article>`
     :`<div class="org-empty">${recording.status==='failed'?say('Расшифровка не получилась.','Transcription failed.'):say('Текст появится после расшифровки.','Text will appear after transcription.')}</div>`;
   const offline=detail?.offline?`<div class="org-inline-note">${esc(orgErrorText(detail.offline))}</div>`:'';
-  return `<section class="workspace org-detail"><header class="record-header"><div class="record-heading"><div class="record-name-row"><h1>${esc(detailTitle())}</h1></div><div class="record-meta">${meta.map(part=>`<span>${esc(part)}</span>`).join('')}</div>${tags}</div>${ctx.mobile()?'':`<div class="record-tools">${detailToolsHtml(false)}</div>`}</header>${offline}${banner}${audioHtml()}${tabs}<div class="transcript-scroll" id="org-scroll">${body}</div></section>`;
+  return `<section class="workspace org-detail"><header class="record-header"><div class="record-heading"><div class="record-name-row"><h1>${esc(detailTitle())}</h1></div><div class="record-meta">${meta.map(part=>`<span>${esc(part)}</span>`).join('')}</div>${tags}${participants}</div>${ctx.mobile()?'':`<div class="record-tools">${detailToolsHtml(false)}</div>`}</header>${offline}${banner}${audioHtml()}${tabs}<div class="transcript-scroll" id="org-scroll">${body}</div></section>`;
 }
 
 // ---------------------------------------------------------------- timed transcript

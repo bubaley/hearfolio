@@ -616,6 +616,8 @@ async fn import_audio(
     let job = JobGuard::acquire("import")?;
     tauri::async_runtime::spawn_blocking(move || {
         let _job = job;
+        #[cfg(target_os = "android")]
+        let source = path.clone();
         // The operation slot is single. While a queued transcription owns it,
         // the import runs without one: that transcription keeps the process
         // (and, on Android, the foreground service) alive meanwhile.
@@ -629,6 +631,10 @@ async fn import_audio(
         if let Some(operation) = operation.as_mut() {
             operation.finish(&result);
         }
+        // Success or failure, the import of a stopped recording is over: hand it
+        // back from the foreground (see `settle_foreground_import`).
+        #[cfg(target_os = "android")]
+        recording::settle_foreground_import(&app, Path::new(&source));
         result
     })
     .await
@@ -1824,6 +1830,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             restart::restart_application,
             recording::start_audio_recording,
+            platform::take_shared_audio,
+            platform::release_shared_audio,
             recording::append_audio_recording,
             recording::stop_audio_recording,
             recording::recover_audio_recordings,

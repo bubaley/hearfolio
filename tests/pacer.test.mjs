@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {Pacer} from '../src/pacer.ts';
+import {Pacer, stepPercent} from '../src/pacer.ts';
 
 const run=(pacer,from,to,step=16)=>{let value=0;for(let now=from;now<=to;now+=step)value=pacer.frame(now);return value;};
 
@@ -44,4 +44,15 @@ test('predicted progress moves between updates but stops short of the next step'
 test('a smaller value restarts the pacer',()=>{
   const pacer=new Pacer('reveal');pacer.reset(50,0);pacer.set(10,100);
   assert.equal(pacer.frame(200),10);
+});
+
+test('a single-step or unsized stage has no percentage to show',()=>{
+  // `progress.copyAudio` 0/1 arrives every second while a recording is compacted;
+  // predicted as a percentage it crept to 92 and froze at "91%".
+  assert.equal(stepPercent(0,1),null);
+  assert.equal(stepPercent(1,1),null);
+  assert.equal(stepPercent(0,0),null);
+  assert.equal(stepPercent(5,Number.NaN),null);
+  assert.equal(stepPercent(3,8),37.5);
+  assert.equal(stepPercent(12,8),100);
 });

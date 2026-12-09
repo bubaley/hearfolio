@@ -14,6 +14,11 @@ test('upload states read like the product spec',()=>{
   const failed=uploadStatus(upload({phase:'failed',error:'errors.orgServer'}),say);
   assert.deepEqual([failed.label,failed.tone,failed.action],['Ошибка загрузки','error','retry-upload']);
   assert.equal(uploadStatus(upload({phase:'failed',error:'errors.orgDisconnected'}),say).action,null);
+  // A failed attempt is visible (with a manual retry) even after part of the file was sent.
+  assert.deepEqual(uploadStatus(upload({phase:'uploading',uploaded:0,error:'errors.orgServer',nextAttemptAt:5000}),say),{label:'Повторяем загрузку',tone:'queued',percent:0,action:'retry-upload'});
+  assert.deepEqual(uploadStatus(upload({phase:'uploading',uploaded:120,error:'errors.orgServer',nextAttemptAt:5000}),say),{label:'Повторяем загрузку · 60%',tone:'queued',percent:60,action:'retry-upload'});
+  assert.equal(uploadStatus(upload({phase:'completing',uploaded:200}),say).label,'Завершаем загрузку');
+  assert.equal(uploadStatus(upload({phase:'completing',uploaded:200,error:'errors.orgServer',nextAttemptAt:5000}),say).label,'Повторяем завершение загрузки');
   const expired=uploadStatus(upload({phase:'failed',error:'errors.orgUnauthorized'}),say);
   assert.deepEqual([expired.label,expired.action],['Нужно войти снова','retry-upload']);
 });

@@ -46,7 +46,7 @@ pub(crate) fn validate_configuration_for(
     Ok(())
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct AudioSelection {
     pub path: String,
     pub name: Option<String>,
@@ -309,6 +309,47 @@ pub async fn share_audio(app: AppHandle, id: String) -> Result<(), String> {
     .map_err(|_| "errors.audioShare")?;
     #[cfg(not(target_os = "android"))]
     save_audio(app, id).await
+}
+/// Audio shared into the app from another Android app, already copied into
+/// private storage (see SharedAudio.kt). Each file is handed out once.
+#[derive(Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedAudio {
+    files: Vec<AudioSelection>,
+    copying: u32,
+    errors: Vec<String>,
+}
+#[tauri::command]
+pub async fn take_shared_audio(app: AppHandle) -> Result<SharedAudio, String> {
+    #[cfg(target_os = "android")]
+    return tauri::async_runtime::spawn_blocking(move || {
+        app.state::<tauri_plugin_recording::Recording<tauri::Wry>>()
+            .invoke::<SharedAudio>("takeSharedAudio", serde_json::json!({}))
+    })
+    .await
+    .map_err(|_| "errors.audioRead")?;
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(SharedAudio::default())
+    }
+}
+/// Removes the private copy of a shared file once it was imported or refused.
+#[tauri::command]
+pub async fn release_shared_audio(app: AppHandle, path: String) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    return tauri::async_runtime::spawn_blocking(move || {
+        app.state::<tauri_plugin_recording::Recording<tauri::Wry>>()
+            .invoke::<serde_json::Value>("releaseSharedAudio", serde_json::json!({"path":path}))
+            .map(|_| ())
+    })
+    .await
+    .map_err(|_| "errors.audioRead")?;
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, path);
+        Ok(())
+    }
 }
 /// Export for audio the archive never took in (see `list_loose_recordings`).
 #[tauri::command]

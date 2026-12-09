@@ -27,7 +27,13 @@ export function uploadStatus(upload:UploadView,say:Say):Status {
   if(upload.error==='errors.orgStorageRejected')return {label:say('Хранилище не принимает файл','Storage refuses the file'),tone:'error',percent:null,action:'retry-upload'};
   if(upload.phase==='queued')return {label:say('В очереди','Queued'),tone:'queued',percent:null,action:null};
   const percent=uploadPercent(upload);
-  if(upload.phase==='uploading'&&upload.uploaded===0&&upload.error)return {label:say('Повторяем загрузку','Retrying upload'),tone:'queued',percent:0,action:null};
+  // The last attempt failed and the worker backs off before the next one (the
+  // error is cleared as soon as bytes move again). Say so even when part of the
+  // file is already on the server, instead of a percentage that does not move.
+  // Every byte is already there when completing fails: only finishing is retried.
+  if(upload.error&&upload.phase==='completing')return {label:say('Повторяем завершение загрузки','Retrying to finish the upload'),tone:'queued',percent,action:'retry-upload'};
+  if(upload.error)return {label:percent>0?`${say('Повторяем загрузку','Retrying upload')} · ${percent}%`:say('Повторяем загрузку','Retrying upload'),tone:'queued',percent,action:'retry-upload'};
+  if(upload.phase==='completing')return {label:say('Завершаем загрузку','Finishing upload'),tone:'progress',percent,action:null};
   return {label:`${say('Загружается','Uploading')} ${percent}%`,tone:'progress',percent,action:null};
 }
 

@@ -3,7 +3,7 @@ import {normalizeAudioCatalog, readAudioCatalog, saveAudioCatalog} from './cloud
 import {RecorderEnvelope,NativeRecordingOrder,NativeRecorderClock,RecordingSnapshotPoll} from './recorder-meter';
 import {RecorderView} from './recorder-canvas';
 import {FrameLoop} from './frame-loop';
-import {Pacer} from './pacer';
+import {Pacer, stepPercent} from './pacer';
 import {pauseAudioRecording, resumeAudioRecording, restoreNativeRecordingFlag, observePendingOperation, operationHandled, markOperationHandled} from './api';
 import type {OperationSnapshot} from './operation-recovery';
 import {describeBusy, type BusyActivity, type BusyNotice} from './busy-activity';
@@ -77,7 +77,7 @@ function syncShownProgress(){
 function runningJob():{id:string;job:Job}|null{for(const [id,job] of jobs)if(job.state==='running')return {id,job};return null;}
 function jobPercent(id:string):number|null{
   if(id===active?.id&&!busy)return progressPercent();
-  const p=jobs.get(id)?.progress;return p?.total?Math.min(99,Math.floor(p.current/p.total*100)):null;
+  const p=jobs.get(id)?.progress,percent=p?stepPercent(p.current,p.total):null;return percent===null?null:Math.min(99,Math.floor(percent));
 }
 function chipLabel(id:string):string{
   if(jobs.has(id)){const percent=jobPercent(id);return percent===null?tr('Распознаём'):`${percent}%`;}
@@ -160,7 +160,7 @@ const frames=new FrameLoop(now=>{
   let again=false;
   if(recordingPhase!=='idle'){paintRecorderMeter(now);again=recordingPhase==='recording';}
   if(revealing){paintReveal(now);again||=revealing;}
-  if(showing()&&progress?.total){paintProgress(now);again=true;}
+  if(showing()&&measured(progress)){paintProgress(now);again=true;}
   return again&&!document.hidden;
 });
 function requestFrames(){frames.request();}
@@ -239,15 +239,17 @@ function paintReveal(now:number){
 // Progress arrives in steps (segment i of n); predict motion inside the current step without claiming it.
 const progressPacer=new Pacer('predict');
 let progressKey='';
+// Stages without measurable progress (one step, unknown size) show no percentage at all.
+function measured(p:Progress|null):p is Progress {return Boolean(p&&stepPercent(p.current,p.total)!==null);}
 function feedProgress(){
-  if(!progress?.total)return;
-  const key=`${progress.kind}:${progress.total}`,percent=Math.min(100,progress.current/progress.total*100),now=performance.now();
+  if(!measured(progress))return;
+  const key=`${progress.kind}:${progress.total}`,percent=stepPercent(progress.current,progress.total)!,now=performance.now();
   // Few large steps (segments) are predicted; byte counts are already fine-grained.
   const step=progress.total<=1000?100/progress.total:undefined;
   if(key!==progressKey){progressKey=key;progressPacer.reset(percent,now);if(progress.kind==='transcribe')progressPacer.expect((settings.chunkSeconds||120)*350);}
   progressPacer.set(percent,now,step);requestFrames();
 }
-function smoothPercent():number|null {return progress?.total?Math.min(99,progressPacer.value):null;}
+function smoothPercent():number|null {return measured(progress)?Math.min(99,progressPacer.value):null;}
 function paintProgress(now:number){
   progressPacer.frame(now);
   const value=smoothPercent();if(value===null)return;
@@ -295,6 +297,15 @@ function notice(message:string,error=false,action?:NoticeAction) {
   if (noticeTimer) clearTimeout(noticeTimer);
   updateNotice();
   if (message&&!error) noticeTimer=setTimeout(()=>{if(status===message&&!isError){status='';updateNotice();}noticeTimer=null;},3500);
+}
+// A failure is reported once. The same error about the same record arriving again within a minute
+// (a re-read result, a replayed event) is the same failure, not a new one.
+const reportedFailures=new Map<string,number>();
+function reportFailure(subject:string,message:string,action?:NoticeAction){
+  const key=`${subject}|${message}`,now=Date.now(),last=reportedFailures.get(key);
+  for(const [seen,at] of reportedFailures)if(now-at>=60_000)reportedFailures.delete(seen);
+  if(last!==undefined&&now-last<60_000)return;
+  reportedFailures.set(key,now);notice(message,true,action);
 }
 let explainingBusy=false;
 async function explainBusy(){
@@ -650,7 +661,7 @@ async function installUpdate() {
 async function restartAfterUpdate(requireUpdate=true) {
   if(busy||(requireUpdate&&!updateInstalled)||!['macos','linux','windows'].includes(platform.os))return;
   if(archiveBusy(jobs)){notice(tr('Дождитесь окончания расшифровок: после этого можно перезапустить приложение.'),true);return;}
-  if(!await mayLeaveSettings()||!await mayReplaceRecord(false))return;
+  if(!await mayLeaveSettings()||!await mayReplaceRecord())return;
   if(!await confirmAction(tr('Перезапустить приложение?'),tr('Текущая работа будет завершена. Сохранённые записи останутся в архиве.'),tr('Перезапустить'),false))return;
   if(busy)return;
   busy=true;render();
@@ -733,7 +744,20 @@ function bindNativePlayer(){
 }
 
 function resetPlayback() {stopPlayerPolling();playerGeneration++;playerId='';playerLoading=false;playerError='';playerState={duration:0,currentTime:0,playing:false};void releaseNativePlayback().catch(()=>{});audioPosition=0;audioWasPlaying=false;const audio=document.querySelector<HTMLAudioElement>('#audio');if(audio){audio.pause();audio.currentTime=0;}}
-async function mayReplaceRecord(discardRecording=true) {if(pendingRecording){if(discardRecording){if(!await discardPendingRecording())return false;}else if(!await confirmAction(tr('Удалить записанное аудио?'),tr('Эта запись ещё не добавлена в архив и будет потеряна.'),tr('Продолжить без записи'),false))return false;}return !text||resultSaved||transcribing()||await confirmAction(tr("Неполный текст не сохранён"),tr("Скопируйте или экспортируйте текст, чтобы сохранить его. При переходе к другой записи этот результат будет потерян."),tr("Продолжить без текста"),false);}
+// Captured audio that did not reach the archive is never lost: it stays among Archive's unprocessed
+// records (retry, export, delete). Moving on sets it aside there instead of asking to delete it, which
+// used to repeat on every action while a stale recording result kept coming back.
+function setAsidePendingRecording(){
+  if(!pendingRecording)return;
+  pendingRecording=null;void refreshLoose();
+  notice(`${tr('Аудио сохранено в разделе «Архив».')}`,false,{label:tr('Открыть'),run:()=>{void changeView('archive');}});
+}
+// The pending recording is set aside only once moving on is confirmed: declining keeps the screen as it was.
+async function mayReplaceRecord() {
+  const proceed=!text||resultSaved||transcribing()||await confirmAction(tr("Неполный текст не сохранён"),tr("Скопируйте или экспортируйте текст, чтобы сохранить его. При переходе к другой записи этот результат будет потерян."),tr("Продолжить без текста"),false);
+  if(proceed)setAsidePendingRecording();
+  return proceed;
+}
 async function mayLeaveSettings() {
   if(settingsSaving||!await mayLeaveRules())return false;
   if(!settingsDraft)return true;
@@ -1007,7 +1031,10 @@ async function cancelRecording(){
   }catch(error){if(platform.os==='android'&&!preview)await syncNativeRecording(true);else resetRecorderUi();if(!['idle'].includes(recordingPhase))notice(errorText(error),true);}
   finally{recordingControlPending=false;render();}
 }
-async function importSelection(selected:AudioSelection,kind:'recording'|'import'|'recovered'='import'):Promise<boolean>{
+// An error message followed by another sentence: end it with a full stop first.
+const sentence=(message:string)=>{const text=message.trim();return /[.!?…]$/.test(text)?text:`${text}.`;};
+// `quiet` decides whether the caller handles an error itself (no notice is shown then).
+async function importSelection(selected:AudioSelection,kind:'recording'|'import'|'recovered'='import',quiet?:(error:unknown)=>boolean):Promise<boolean>{
   beginOperation('import',tr('Добавляем запись'));settingsDraft=null;view='work';render();
   const generation=operationGeneration;
   let imported=false;
@@ -1023,7 +1050,14 @@ async function importSelection(selected:AudioSelection,kind:'recording'|'import'
     if(refreshed[0].status==='fulfilled')settings=refreshed[0].value;
     if(refreshed[1].status==='fulfilled')history=sortHistory(refreshed[1].value);
     else notice(errorText(refreshed[1].reason),true);
-  }catch(error){if(generation===operationGeneration)notice(`${tr('Не удалось добавить запись: ')}${errorText(error)}`,true);}
+  }catch(error){
+    if(quiet?.(error)){/* The caller reports it. */}
+    else if(generation===operationGeneration){
+      // The captured audio stays on the device: the screen offers to save it again, Archive lists it.
+      if(kind==='recording'){void refreshLoose();notice(`${tr('Не удалось добавить запись: ')}${sentence(errorText(error))} ${tr('Аудио сохранено в разделе «Архив».')}`,true);}
+      else notice(`${tr('Не удалось добавить запись: ')}${errorText(error)}`,true);
+    }
+  }
   finally{if(generation===operationGeneration){endOperation();render();}}
   return imported;
 }
@@ -1093,7 +1127,7 @@ async function renameEntry(id:string) {
 async function deleteEntry(id:string) {
   if(busy)return;
   if(processing(id)){notice(errorText('errors.recordProcessing'),true);return;}const entry=history.find(item=>item.id===id);if(!entry)return;
-  if(active?.id===id&&text&&!resultSaved&&!await mayReplaceRecord(false))return;
+  if(active?.id===id&&text&&!resultSaved&&!await mayReplaceRecord())return;
   if(!await confirmAction(tr("Удалить запись?"),`«${displayName(entry)}${tr("» и её расшифровка будут удалены из архива. Исходный файл останется на месте.")}`,tr("Удалить запись")))return;
   try{await call('delete_history',{id});history=history.filter(item=>item.id!==id);if(active?.id===id){resetPlayback();active=null;text='';segments=[];outputTab='transcript';resultSaved=false;previousResult=null;if(platform.mobile)view='history';}render();}
   catch(error){notice(`${tr("Не удалось удалить запись: ")}${errorText(error)}`,true);}
@@ -1182,7 +1216,7 @@ async function jobEnded(event:QueueEvent,job?:Job){
       if(cancelled){status=message;isError=false;noticeAction=null;}
       else if(String(event.error).includes('errors.operationBusy')){status='';noticeAction=null;void explainBusy();}
       else{status=`${tr("Не удалось завершить распознавание: ")}${message}`;isError=true;noticeAction={message:status,label:tr('Повторить'),run:retry};}
-    }else if(!cancelled)notice(`«${name()}»: ${tr("не удалось завершить распознавание: ")}${message}`,true,{label:tr('Открыть'),run:retry.bind(null)});
+    }else if(!cancelled)reportFailure(`job:${id}`,`«${name()}»: ${tr("не удалось завершить распознавание: ")}${message}`,{label:tr('Открыть'),run:retry.bind(null)});
   }
   render();
 }
@@ -1228,6 +1262,8 @@ async function initialize() {
     const slow=setTimeout(()=>{restoring=true;render();},600);
     try{await syncNativeOperation();await syncNativeRecording();await importQuickRecordings();}
     finally{clearTimeout(slow);restoring=false;nativeRecovery=false;render();}
+    // Files shared into the app, including copies a previous session did not import yet.
+    void takeSharedAudio();
   }
   // A crash during a desktop recording leaves a repaired WAV in temp; archive it instead of losing it.
   if(!preview&&['macos','linux','windows'].includes(platform.os)){try{const recovered=await call<AudioSelection[]>('recover_audio_recordings');for(const selection of recovered)await importSelection(selection,'recovered');if(recovered.length)notice(`${tr('Восстановлено записей после сбоя:')} ${recovered.length}`);}catch(error){notice(errorText(error),true);}}
@@ -1296,7 +1332,27 @@ let lastNativeRecordingResult='';
 // starts; without a receipt a failed save would reopen its screen on every launch, even after the
 // audio was archived or deleted from Archive.
 function recordingReceipt(p:NativeRecordingResult){return p.entry?`recording:${p.entry.id}`:p.path?`recording-result:${p.path}:${p.stateRevision??''}:${p.error??''}`:'';}
-async function finishNativeRecording(p:NativeRecordingResult){const key=JSON.stringify(p),receipt=recordingReceipt(p);if(key===lastNativeRecordingResult||(receipt&&operationHandled(receipt))){if(recordingPhase!=='idle'){resetRecorderUi();render();}return;}lastNativeRecordingResult=key;if(receipt)markOperationHandled(receipt);resetRecorderUi();pendingRecording=p.selection||null;if(p.entry&&await orgAfterImport(p.entry,"recording")){await refreshHistory();render();notice(tr("Запись сохранена"));return;}if(p.entry){resetPlayback();active=p.entry;restoreConfiguration(p.entry);text='';segments=[];outputTab='transcript';resultSaved=false;previousResult=null;view='work';await refreshHistory();}render();if(p.error)notice(errorText(p.error),true);else notice(tr('Запись сохранена'));if(!p.entry)void refreshLoose();}
+const fileName=(path:string)=>path.split(/[\\/]/).pop()||'';
+async function finishNativeRecording(p:NativeRecordingResult){
+  const key=JSON.stringify(p),receipt=recordingReceipt(p);
+  if(key===lastNativeRecordingResult||(receipt&&operationHandled(receipt))){if(recordingPhase!=='idle'){resetRecorderUi();render();}return;}
+  lastNativeRecordingResult=key;if(receipt)markOperationHandled(receipt);resetRecorderUi();
+  if(p.entry){
+    pendingRecording=null;
+    if(await orgAfterImport(p.entry,"recording")){await refreshHistory();render();notice(tr("Запись сохранена"));return;}
+    resetPlayback();active=p.entry;restoreConfiguration(p.entry);text='';segments=[];outputTab='transcript';resultSaved=false;previousResult=null;view='work';await refreshHistory();
+    render();if(p.error)reportFailure(`recording:${p.entry.id}`,errorText(p.error));else notice(tr('Запись сохранена'));
+    return;
+  }
+  // A failed save keeps its audio among unprocessed records. Offer to save it again only while that
+  // audio is really there: a result about a file that an import (or an organization upload) already
+  // took, or that was deleted, used to bring back a phantom "unsaved recording" and its error.
+  await refreshLoose();
+  const selection=p.selection,kept=selection&&(looseError||loose.some(item=>fileName(item.path)===fileName(selection.path)))?selection:null;
+  if(selection&&!kept){render();return;}
+  pendingRecording=kept;render();
+  if(p.error)reportFailure(`recording:${fileName(p.path||selection?.path||'')}`,errorText(p.error));else notice(tr('Запись сохранена'));
+}
 subscribe<NativeRecordingResult>('recording-native-finished',p=>{if(nativeRecordingOrder.acceptResult(p))void finishNativeRecording(p);}).catch(()=>{});
 let quickFinishing=false;
 async function finishQuickRecording(){if(quickFinishing)return;quickFinishing=true;try{const entries=await call<Entry[]>('import_quick_recordings');externalRecording=false;recordingPhase='idle';busy=false;if(entries.length){const entry=entries[entries.length-1];if(!active||resultSaved||!text){resetPlayback();active=entry;restoreConfiguration(entry);text='';segments=[];outputTab='transcript';resultSaved=false;previousResult=null;}await refreshHistory();notice(tr('Запись сохранена'));}render();}catch(e){if(!String(e).includes('operationBusy')){externalRecording=false;recordingPhase='idle';busy=false;render();notice(errorText(e),true);}}finally{quickFinishing=false;}}
@@ -1338,10 +1394,72 @@ let lastNativePoll=0;setInterval(()=>{const now=performance.now();if(now-lastNat
 
 
 let importingQuick=false,quickImportFailed=false;
-async function importQuickRecordings(retry=false){if(retry)quickImportFailed=false;if(quickImportFailed||importingQuick||busy||platform.os!=='android')return;importingQuick=true;try{const entries=await call<Entry[]>('import_quick_recordings');if(entries.length){await refreshHistory();notice(currentLanguage()==='ru'?`Добавлено записей: ${entries.length}`:`Recordings added: ${entries.length}`);}}catch(e){if(!String(e).includes('operationBusy')){quickImportFailed=true;notice(`${errorText(e)} ${tr('Аудио сохранено в разделе «Архив».')}`,true);void refreshLoose();}}finally{importingQuick=false;}}
+async function importQuickRecordings(retry=false){if(retry)quickImportFailed=false;if(quickImportFailed||importingQuick||busy||platform.os!=='android')return;importingQuick=true;try{const entries=await call<Entry[]>('import_quick_recordings');if(entries.length){await refreshHistory();notice(currentLanguage()==='ru'?`Добавлено записей: ${entries.length}`:`Recordings added: ${entries.length}`);}}catch(e){if(!String(e).includes('operationBusy')){quickImportFailed=true;notice(`${sentence(errorText(e))} ${tr('Аудио сохранено в разделе «Архив».')}`,true);void refreshLoose();}}finally{importingQuick=false;}}
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)void importQuickRecordings(true);});
 
 setInterval(()=>{if(!document.hidden&&platform.os==='android')void importQuickRecordings();},5000);
+
+// Audio shared from another app through the Android share sheet. The native side copies each file into
+// private storage at once (the sender's permission is temporary); here it goes through the ordinary
+// import as soon as nothing else holds the screen: no recording, save, dialog or startup recovery.
+type SharedAudioBatch={files:AudioSelection[];copying:number;errors:string[]};
+// The native side lists every finished copy still on disk, so the queue survives a WebView reload.
+// `sharedKnown` holds paths already queued, imported or kept after a failure: a path is queued once
+// per page; it is forgotten when the directory no longer lists it.
+let sharedQueue:AudioSelection[]=[],sharedCopying=0,takingShared=false,importingShared=false;
+const sharedKnown=new Set<string>();
+let sharedTimer:ReturnType<typeof setTimeout>|null=null;
+// Polled on start, when the app becomes visible or focused, and only while copies or imports wait.
+function scheduleSharedPoll(){
+  if(sharedTimer!==null||document.hidden||!(sharedCopying||sharedQueue.length))return;
+  sharedTimer=setTimeout(()=>{sharedTimer=null;void takeSharedAudio();},1500);
+}
+async function takeSharedAudio(){
+  if(preview||platform.os!=='android'||takingShared)return;
+  takingShared=true;
+  try{
+    const batch=await call<SharedAudioBatch>('take_shared_audio'),wasCopying=sharedCopying;
+    sharedCopying=batch.copying;
+    const listed=new Set(batch.files.map(file=>file.path));
+    for(const path of sharedKnown)if(!listed.has(path))sharedKnown.delete(path);
+    for(const file of batch.files)if(!sharedKnown.has(file.path)){sharedKnown.add(file.path);sharedQueue.push(file);}
+    for(const error of new Set(batch.errors))reportFailure('shared-audio',`${tr('Не удалось получить файл: ')}${errorText(error)}`);
+    if(sharedCopying&&!wasCopying&&!busy)notice(tr('Получаем файл…'));
+  }catch{/* Read again on the next poll. */}
+  finally{takingShared=false;}
+  await importSharedAudio();
+  scheduleSharedPoll();
+}
+function releaseSharedAudio(item:AudioSelection){void call('release_shared_audio',{path:item.path}).catch(()=>{});}
+const errorCode=(error:unknown)=>String(error instanceof Error?error.message:error).split('|')[0];
+// The file itself cannot be imported: retrying would fail the same way, so its copy is removed.
+const permanentImportError=(error:unknown)=>/^errors\.(audio\w*|recordMissing)$/.test(errorCode(error));
+async function importSharedAudio(){
+  if(importingShared||!sharedQueue.length||busy||restoring||nativeRecovery||pickingAudio||settingsSaving||recordingPhase!=='idle'||document.querySelector('dialog[open]'))return;
+  importingShared=true;
+  try{
+    // The same questions as choosing a file: unsaved text or settings are not dropped silently.
+    if((active&&!await newRecord())||!await mayLeaveSettings()||!await mayReplaceRecord()){
+      // Not an answer from the user (another task, a settings save, a recording started): try again later.
+      if(busy||settingsSaving||recordingPhase!=='idle')return;
+      for(const item of sharedQueue.splice(0))releaseSharedAudio(item);
+      notice(tr('Файл не добавлен.'));return;
+    }
+    while(sharedQueue.length&&!busy&&recordingPhase==='idle'){
+      const item=sharedQueue.shift()!;
+      let failure:unknown=null,failed=false;
+      const imported=await importSelection(item,'import',error=>{failed=true;failure=error;return String(error).includes('errors.operationBusy');});
+      if(imported||(failed&&permanentImportError(failure))){releaseSharedAudio(item);continue;}
+      // Another task holds the import slot: the file waits in the queue for the next poll.
+      if(failed&&String(failure).includes('errors.operationBusy')){sharedQueue.unshift(item);break;}
+      // Anything else (storage, archive) may pass later: the copy stays on disk and is offered again
+      // on the next start; files nobody imports are removed after two days.
+    }
+  }finally{importingShared=false;}
+}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)void takeSharedAudio();});
+// Split screen: the app may stay visible while a file is shared from the app next to it.
+window.addEventListener('focus',()=>{void takeSharedAudio();});
 
 // `startup`: the one report of a transcription that a crash or a forced quit cut short. Every other
 // transcription is the native queue's business (see `transcription-queue`), not a foreground operation.
