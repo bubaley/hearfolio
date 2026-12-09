@@ -152,6 +152,29 @@ jobs:
       - uses: ./.github/actions/setup-android
         with:
           cache-profile: release
+      - name: Resolve Maven Central through Google's mirror
+        # Release-only Gradle tasks fetch artifacts the debug cache never holds,
+        # and repo.maven.apache.org rate-limits hosted runners with 429.
+        # Kept inline so a tag retry (which checks out old actions) still gets it.
+        run: |
+          mkdir -p "$HOME/.gradle/init.d"
+          cat > "$HOME/.gradle/init.d/maven-central-mirror.gradle" <<'GRADLE'
+          def central = 'https://repo.maven.apache.org/maven2'
+          def mirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
+          def useMirror = { repos ->
+            repos.withType(MavenArtifactRepository).configureEach { repo ->
+              if (repo.url.toString().startsWith(central)) repo.url = mirror
+            }
+          }
+          beforeSettings { settings ->
+            useMirror(settings.pluginManagement.repositories)
+            useMirror(settings.dependencyResolutionManagement.repositories)
+          }
+          allprojects { project ->
+            useMirror(project.buildscript.repositories)
+            useMirror(project.repositories)
+          }
+          GRADLE
       - name: Build arm64 APK and AAB
         run: |
           node scripts/release.mjs check
