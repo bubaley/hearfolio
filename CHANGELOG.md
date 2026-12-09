@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.15.0 (2026-12-09)
+
+### Features
+
+- **android:** accept shared audio and make the upload flow honest ([aab9204](https://github.com/bubaley/hearfolio/commit/aab92044b83ae8d0b8448e956bd2e85f53cee9e0))
+
 ## 0.14.3 (2026-11-24)
 
 ### Fixes and performance
