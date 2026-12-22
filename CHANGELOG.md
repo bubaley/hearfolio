@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.15.1 (2026-12-22)
+
+### Fixes and performance
+
+- **recording:** save audio in the background without blocking the next recording ([5eeff16](https://github.com/bubaley/hearfolio/commit/5eeff1662f038d91864603cc8599d44cc4f61cd7))
+
+### Maintenance
+
+- **release:** resolve Maven Central through Google's mirror for Android ([1521649](https://github.com/bubaley/hearfolio/commit/152164963a8bb054b76a8ebe62df8f0e25fa05bb))
+
 ## 0.15.0 (2026-12-09)
 
 ### Features
