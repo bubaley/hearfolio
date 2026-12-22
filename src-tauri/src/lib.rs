@@ -13,6 +13,7 @@ mod recording;
 mod records;
 mod restart;
 mod resume;
+mod saves;
 mod storage;
 use cloud::RecognitionConfig;
 use records::{
@@ -114,7 +115,7 @@ impl JobGuard {
             let blocked = jobs.heavy.is_some()
                 || jobs.light.is_some()
                 || (kind != "transcribe" && RECORDING_ACTIVE.load(Ordering::Acquire))
-                || (moves_archive && queue::is_busy());
+                || (moves_archive && (queue::is_busy() || saves::busy()));
             if blocked {
                 return Err("errors.operationBusy".to_owned());
             }
@@ -158,6 +159,7 @@ fn job_holder() -> Option<(&'static str, Duration)> {
         .as_ref()
         .or(jobs.light.as_ref())
         .map(|owner| (owner.kind, owner.since.elapsed()))
+        .or_else(|| saves::busy().then_some(("import", Duration::ZERO)))
         .or_else(|| queue::is_busy().then_some(("transcribe", Duration::ZERO)))
 }
 impl Drop for JobGuard {
@@ -348,7 +350,9 @@ fn emit(
     total: u64,
     elapsed: u64,
 ) {
-    if background::stale_thread() {
+    if (kind == "import" && background::current_operation_id().is_none())
+        || background::stale_thread()
+    {
         return;
     }
     background::operation_progress(
@@ -616,8 +620,9 @@ async fn import_audio(
     let job = JobGuard::acquire("import")?;
     tauri::async_runtime::spawn_blocking(move || {
         let _job = job;
-        #[cfg(target_os = "android")]
-        let source = path.clone();
+        if recording::source_id(Path::new(&path)).is_some_and(|id| saves::contains(&id)) {
+            return Err("errors.operationBusy".into());
+        }
         // The operation slot is single. While a queued transcription owns it,
         // the import runs without one: that transcription keeps the process
         // (and, on Android, the foreground service) alive meanwhile.
@@ -631,10 +636,6 @@ async fn import_audio(
         if let Some(operation) = operation.as_mut() {
             operation.finish(&result);
         }
-        // Success or failure, the import of a stopped recording is over: hand it
-        // back from the foreground (see `settle_foreground_import`).
-        #[cfg(target_os = "android")]
-        recording::settle_foreground_import(&app, Path::new(&source));
         result
     })
     .await
@@ -646,7 +647,7 @@ fn import_audio_sync(
     name: Option<String>,
     configuration: RecognitionConfig,
 ) -> Result<HistoryEntry, String> {
-    import_audio_with_id(app, path, name, configuration, None)
+    import_audio_with_id(app, path, name, configuration, None, None)
 }
 fn import_audio_with_id(
     app: &tauri::AppHandle,
@@ -654,6 +655,7 @@ fn import_audio_with_id(
     name: Option<String>,
     mut configuration: RecognitionConfig,
     stable_id: Option<String>,
+    captured_at: Option<u64>,
 ) -> Result<HistoryEntry, String> {
     configuration.validate()?;
     platform::validate_configuration(&configuration)?;
@@ -766,7 +768,7 @@ fn import_audio_with_id(
             fs::File::create(&staging).map_err(|e| format!("errors.operationFailed|{e}"))?;
         let start = Instant::now();
         let mut copied = 0u64;
-        let mut buffer = [0u8; 1024 * 1024];
+        let mut buffer = vec![0u8; 256 * 1024];
         let copy_result = (|| -> Result<(), String> {
             loop {
                 background::check_current()?;
@@ -845,11 +847,16 @@ fn import_audio_with_id(
         output_path: None,
         model: None,
         configuration: Some(configuration),
-        created_at: clock(),
+        created_at: captured_at.unwrap_or_else(clock),
         completed_at: None,
         size_bytes: Some(copied),
-        duration_seconds: audio_duration(&target)
-            .or_else(|| platform::native_audio_duration(app, &target)),
+        duration_seconds: audio_duration(&target).or_else(|| {
+            if captured_at.is_none() {
+                platform::native_audio_duration(app, &target)
+            } else {
+                None
+            }
+        }),
         results: vec![],
         incomplete_ranges: vec![],
     };
@@ -981,7 +988,7 @@ fn rename_history(id: String, name: String) -> Result<HistoryEntry, String> {
 fn delete_history(id: String) -> Result<(), String> {
     let _job = JobGuard::acquire("archive")?;
     // Queued or running: the transcription would write into a deleted record.
-    if queue::contains(&id) {
+    if queue::contains(&id) || saves::contains(&id) {
         return Err("errors.recordProcessing".into());
     }
     let _lock = history_lock()?;
@@ -993,7 +1000,7 @@ fn delete_history(id: String) -> Result<(), String> {
 #[tauri::command]
 fn clear_history() -> Result<(), String> {
     let _job = JobGuard::acquire("archive")?;
-    if queue::is_busy() {
+    if queue::is_busy() || saves::busy() {
         return Err("errors.operationBusy".into());
     }
     let _lock = history_lock()?;
@@ -1825,6 +1832,9 @@ pub fn run() {
                     .allow_directory(root.join("input"), false)?;
             }
             org::install(app.handle());
+            if let Ok(root) = base() {
+                saves::resume(app.handle(), &root.join("temp"));
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1834,6 +1844,8 @@ pub fn run() {
             platform::release_shared_audio,
             recording::append_audio_recording,
             recording::stop_audio_recording,
+            saves::recording_saves,
+            saves::acknowledge_local_save,
             recording::recover_audio_recordings,
             recording::cancel_audio_recording,
             recording::discard_audio_recording,

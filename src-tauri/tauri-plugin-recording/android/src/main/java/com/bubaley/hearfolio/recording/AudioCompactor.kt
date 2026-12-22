@@ -92,8 +92,9 @@ internal object AudioCompactor {
                 var progress = SystemClock.elapsedRealtime()
                 while (!outputDone) {
                     check(SystemClock.elapsedRealtime() - progress < STALL_MS) { "AAC encoder stalled" }
+                    var fed = false
                     if (!inputDone) {
-                        val index = codec.dequeueInputBuffer(TIMEOUT_US)
+                        val index = codec.dequeueInputBuffer(0L)
                         if (index >= 0) {
                             val buffer = requireNotNull(codec.getInputBuffer(index))
                             buffer.clear()
@@ -107,26 +108,34 @@ internal object AudioCompactor {
                                 buffer.put(chunk, 0, size)
                                 codec.queueInputBuffer(index, 0, size, time, 0)
                                 consumed += size
+                                fed = true
                             }
                             progress = SystemClock.elapsedRealtime()
                         }
                     }
-                    val index = codec.dequeueOutputBuffer(info, TIMEOUT_US)
-                    if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                        check(!muxing)
-                        track = activeMuxer.addTrack(codec.outputFormat)
-                        activeMuxer.start(); muxing = true
-                    } else if (index >= 0) {
-                        val buffer = requireNotNull(codec.getOutputBuffer(index))
-                        if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) info.size = 0
-                        if (info.size > 0) {
-                            check(muxing)
-                            buffer.position(info.offset); buffer.limit(info.offset + info.size)
-                            activeMuxer.writeSampleData(track, buffer, info)
+                    // One PCM buffer may produce several AAC packets. Drain them
+                    // before asking for input again. Block only when out of work.
+                    var wait = if (fed) 0L else TIMEOUT_US
+                    while (!outputDone) {
+                        val index = codec.dequeueOutputBuffer(info, wait)
+                        if (index == MediaCodec.INFO_TRY_AGAIN_LATER) break
+                        wait = 0L
+                        if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                            check(!muxing)
+                            track = activeMuxer.addTrack(codec.outputFormat)
+                            activeMuxer.start(); muxing = true
+                        } else if (index >= 0) {
+                            val buffer = requireNotNull(codec.getOutputBuffer(index))
+                            if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) info.size = 0
+                            if (info.size > 0) {
+                                check(muxing)
+                                buffer.position(info.offset); buffer.limit(info.offset + info.size)
+                                activeMuxer.writeSampleData(track, buffer, info)
+                            }
+                            codec.releaseOutputBuffer(index, false)
+                            if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
+                            progress = SystemClock.elapsedRealtime()
                         }
-                        codec.releaseOutputBuffer(index, false)
-                        if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
-                        progress = SystemClock.elapsedRealtime()
                     }
                 }
                 check(consumed == wav.dataBytes)

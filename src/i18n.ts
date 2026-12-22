@@ -221,9 +221,8 @@ const messages: Record<string,string> = {
   'Не обработано записей:':'Unprocessed recordings:','Они в «Архиве».':'Find them in Archive.',
   'Аудио сохранено в разделе «Архив».':'The audio is kept in Archive.',
   'Не удалось получить файл: ':'Could not receive the file: ','Получаем файл…':'Receiving the file…','Файл не добавлен.':'The file was not added.',
-  'Сохранение записи прервалось. Аудио не потеряно — оно в разделе «Архив».':'Saving the recording was interrupted. The audio is safe — find it in Archive.',
   'Сверьте с аудио:':'Check against the audio:',
-  'Расшифровка не завершена':'Transcription is unfinished','Не завершена':'Unfinished','Восстанавливаем запись…':'Restoring the recording…','Аудио сохранено. Это займёт немного времени.':'The audio is safe. This will take a moment.',
+  'Расшифровка не завершена':'Transcription is unfinished','Не завершена':'Unfinished',
   'Часть записи распознана не полностью:':'Part of the recording was not fully transcribed:','Сверьте эти места с аудио.':'Check these passages against the audio.',
   'выберите аудиофайл':'choose an audio file','выберите на диске':'choose one on disk','потоковый текст':'streaming text','файл целиком':'whole file',
 };

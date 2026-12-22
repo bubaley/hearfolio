@@ -99,7 +99,7 @@ async function invokeOperation<T>(command:string,args:Record<string,unknown>):Pr
 }
 
 // Captured audio that never made it into the archive (failed or interrupted import).
-export type LooseRecording = {path:string;sizeBytes:number;createdAt:number;durationSeconds?:number|null};
+export type LooseRecording = {id?:string;path:string;sizeBytes:number;createdAt:number;durationSeconds?:number|null};
 let previewLoose:LooseRecording[]=new URLSearchParams(window.location.search).get('loose')==='1'?[{path:'/preview/temp/hearfolio-recording-1.wav',sizeBytes:362_000_000,createdAt:Date.now()-3*3600_000,durationSeconds:3780}]:[];
 export const listLooseRecordings=()=>call<LooseRecording[]>('list_loose_recordings');
 export const adoptLooseRecording=(path:string)=>call<void>('adopt_loose_recording',{path});
@@ -341,13 +341,13 @@ export async function resumeAudioRecording():Promise<void>{
   if(fixtureRecording){if(fixturePaused)fixtureStartedAt=performance.now();fixturePaused=false;return;}
   if(!browserRecording)throw new Error('errors.recordingUnavailable');browserRecording.paused=false;
 }
-export async function stopAudioRecording():Promise<AudioSelection|null> {
-  if(!preview&&nativePlatform?.os==='android'){const result=await call<AudioSelection>('stop_audio_recording');nativeRecordingActive=false;return result;}
+export async function stopAudioRecording(name:string,configuration:RecognitionConfig):Promise<AudioSelection|null> {
+  if(!preview&&nativePlatform?.os==='android'){return call<AudioSelection>('stop_audio_recording',{name,configuration});}
   if(fixtureRecording){fixtureRecording=false;const samples=Int16Array.from({length:48000},(_,index)=>Math.round(Math.sin(index*2*Math.PI*440/16000)*1000));const file=recordingWav([samples],16000);return {path:registerPreviewFile(file),name:file.name};}
   const recording=browserRecording;if(!recording)throw new Error('errors.recordingUnavailable');browserRecording=null;
   closeBrowserRecording(recording);if(!preview&&!recording.error)flushRecordingBatch(recording,true);await recording.queue;
   if(recording.error){if(!preview)await call('cancel_audio_recording').catch(()=>{});throw recording.error;}
-  if(!preview)return call<AudioSelection>('stop_audio_recording');
+  if(!preview)return call<AudioSelection>('stop_audio_recording',{name,configuration});
   if(!recording.chunks.length)throw new Error('errors.recordingEmpty');
   const file=recordingWav(recording.chunks,recording.context.sampleRate);return {path:registerPreviewFile(file),name:file.name};
 }

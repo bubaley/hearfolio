@@ -321,9 +321,10 @@ class RecordingService : Service() {
         }
         finally { savedEnvelope=active.envelope(); recoveredElapsedMillis=active.elapsedMillis; recorder=null;stateRevision++ }
         RecordingService.error = if(error.isNotEmpty()) error else RecordingService.error
+        if (state == "finished" && !quickRecording) RecordingSaveService.begin(this, File(path))
         releaseWake(); handler.removeCallbacks(deadline); persist(this)
         if(latestRecordingStartId==captureStartId) stopForeground(STOP_FOREGROUND_REMOVE)
-        if(finishFromNotification && !cancellationRequested) try { getSystemService(NotificationManager::class.java).notify(ID,notification(true)) } catch(failure:Exception) { Log.w("HearfolioRecording","Terminal notification failed",failure) }
+        if(finishFromNotification && !cancellationRequested && (quickRecording || interrupted || state=="error")) try { getSystemService(NotificationManager::class.java).notify(ID,notification(true)) } catch(failure:Exception) { Log.w("HearfolioRecording","Terminal notification failed",failure) }
         stopSelf(if(latestRecordingStartId==captureStartId) latestStartId else captureStartId)
         if(destroyed && instance===this) instance=null
         RecordingTileService.refresh(this)

@@ -186,10 +186,15 @@ class RecordingPlugin(private val activity: Activity) : Plugin(activity) {
         val requestedPath=RecorderPathIdentity.canonical(invoke.parseArgs(StartArgs::class.java).path)
         recordingCommand(invoke) {
             if(requestedPath!=RecordingService.path) {invoke.reject("errors.recordingUnavailable");return@recordingCommand}
-            // Rust acknowledges only after it has durably imported this file.
-            if(RecordingService.state=="finished") {invoke.resolve();return@recordingCommand}
+            // Rust acknowledges once the save queue owns the closed WAV.
+            if(RecordingService.state=="finished") {
+                if (RecordingService.interrupted) invoke.reject("errors.recordingInterrupted") else invoke.resolve()
+                return@recordingCommand
+            }
             val error=RecordingService.instance?.finish(false,requestedPath) ?: "errors.recordingUnavailable"
-            if(error.isEmpty())invoke.resolve() else invoke.reject(error)
+            if (error.isNotEmpty()) invoke.reject(error)
+            else if (RecordingService.interrupted) invoke.reject("errors.recordingInterrupted")
+            else invoke.resolve()
         }
     }
     @Command
@@ -443,6 +448,9 @@ class RecordingPlugin(private val activity: Activity) : Plugin(activity) {
                 val target = File(args.output).canonicalFile
                 require(target.path.startsWith(activity.dataDir.canonicalPath + File.separator) && target.name.endsWith(".m4a") && !target.exists())
                 output = target
+                // Also protect quick recordings and jobs resumed after a restart.
+                if (File(input.parentFile, input.nameWithoutExtension + ".save.json").isFile)
+                    RecordingSaveService.begin(activity, input)
                 val duration = AudioCompactor.encodeAac(input, target, args.bitrate)
                 invoke.resolve(JSObject().put("durationMillis", duration))
             } catch (error: Exception) {

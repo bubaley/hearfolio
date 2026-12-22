@@ -5,13 +5,16 @@ Requires adb and Node >=22 (native WebSocket). No emulator microphone input or
 network service is needed: silent PCM still proves that capture actually runs.
 """
 import argparse
+import array
 import io
 import json
+import math
 import pathlib
 import re
 import subprocess
 import time
 import urllib.request
+import uuid
 import wave
 
 CDP = r"""
@@ -246,10 +249,21 @@ class Smoke:
             self.wait(lambda: self.state('recording') and self.status()['elapsedMillis'] > baseline + 500, 'native resume')
         self.click('#stop-recording')
         identifier = 'hearing-recording-' + pathlib.Path(source).stem.removeprefix('hearfolio-recording-')
+        if pause:
+            # Leave immediately after Stop. Do not poll the WebView: saving must
+            # reach the durable archive without a second foreground IPC call.
+            self.adb('shell', 'input', 'keyevent', '3')
+            history = str(pathlib.Path(source).parent.parent / 'history.json')
+            def committed():
+                raw = self.adb('exec-out', 'run-as', self.args.package, 'cat', history, check=False)
+                return identifier in raw
+            self.wait(committed, 'archive commit with activity hidden', timeout=60, check_foreground=False)
+            self.adb('shell', 'am', 'start', '-W', '-f', '0x24000000', '-n', self.args.package + '/.MainActivity')
+            self.reconnect()
+        self.wait(lambda: self.evaluate('!!document.querySelector("#quick-record:enabled")'), 'recorder unlocked')
         entry = self.wait(lambda: self.history_entry(identifier), 'durable archived recording', timeout=60)
-        # The archive write precedes the UI's import completion. Do not start
-        # another capture while that foreground operation is still settling.
-        self.wait(lambda: self.evaluate(f'!!document.querySelector("[data-rename=\\"{identifier}\\"]") && !!document.querySelector("[data-back]:not(:disabled):not([hidden])")'), 'saved recording UI')
+        self.wait(lambda: self.evaluate(f"!!document.querySelector('[data-history={identifier}]')"), 'saved recording row')
+        assert len([item for item in self.invoke('list_history') if item['id'] == identifier]) == 1
         audio = self.adb('exec-out', 'run-as', self.args.package, 'cat', entry['inputPath'], binary=True)
         # Finished recordings are compacted to AAC in MP4; the WAV is kept only when compaction fails.
         if entry['inputPath'].endswith('.m4a'):
@@ -264,7 +278,69 @@ class Smoke:
         self.foreground()
         return identifier
 
+    def recovery(self):
+        """Interrupt a long save, then capture again while it is being recovered."""
+        assert self.adb('shell', 'getprop', 'ro.kernel.qemu') == '1', 'Requires an emulator'
+        package = self.args.package
+        stamp = str(time.time_ns())
+        first = 'hearing-recording-' + stamp
+        stem = 'archive/temp/hearfolio-recording-' + stamp
+
+        def write(suffix, content):
+            serial = ['-s', self.args.serial] if self.args.serial else []
+            subprocess.run(['adb', *serial, 'shell', '-T', 'run-as', package, 'sh', '-c',
+                            f"'cat > {stem}{suffix}'"], input=content, check=True, timeout=60)
+
+        def launch():
+            self.adb('shell', 'am', 'start', '-W', '-n', package + '/.MainActivity')
+            self.reconnect()
+
+        def pending():
+            return self.invoke('recording_saves')['pending']
+
+        self.adb('shell', 'am', 'force-stop', package)
+        audio = io.BytesIO()
+        with wave.open(audio, 'wb') as wav:
+            wav.setparams((1, 2, 16000, 0, 'NONE', 'not compressed'))
+            tone = array.array('h', (int(1800 * math.sin(2 * math.pi * 220 * i / 16000)) for i in range(16000)))
+            wav.writeframes(tone.tobytes() * 1200)
+        write('.wav', audio.getvalue())
+        write('.save.json', json.dumps({
+            'name': 'Recovery.wav', 'created_at': int(time.time() * 1000), 'client_id': str(uuid.uuid4()),
+            'configuration': {'provider': 'openrouter', 'model': 'google/gemini-2.5-flash', 'mode': 'streaming'},
+            'warning': None, 'destination': None,
+        }).encode())
+        launch()
+        assert first in pending()
+        self.adb('shell', 'am', 'force-stop', package)
+        launch()
+        self.wait(lambda: self.evaluate('document.querySelectorAll(".save-status").length === 1'), 'one save status')
+        self.click('#quick-record')
+        session = self.wait(lambda: self.state('recording'), 'capture during recovery')
+        assert first in pending()
+        second = 'hearing-recording-' + pathlib.Path(session['path']).stem.removeprefix('hearfolio-recording-')
+        self.wait(lambda: self.status().get('elapsedMillis', 0) > 1700, 'new PCM samples')
+        self.click('#stop-recording')
+        self.wait(lambda: self.evaluate('!!document.querySelector("#quick-record:enabled")'), 'recorder unlocked')
+        self.adb('shell', 'input', 'keyevent', '3')
+
+        def both_committed():
+            raw = self.adb('exec-out', 'run-as', package, 'cat', 'archive/history.json', check=False)
+            return first in raw and second in raw
+
+        self.wait(both_committed, 'both archive commits', timeout=140, check_foreground=False)
+        launch()
+        for identifier, minimum in [(first, 1199), (second, 1)]:
+            entries = [item for item in self.invoke('list_history') if item['id'] == identifier]
+            assert len(entries) == 1 and entries[0]['durationSeconds'] >= minimum, entries
+        assert not pending() and not self.invoke('list_loose_recordings')
+        self.collect_trace('after-recovery')
+        assert not [item for item in self.traces[-1]['changes'] if item.get('notice')]
+        print('PASS: interrupted 20-minute save, simultaneous capture, two unique background saves, no notices')
+
     def run(self):
+        if self.args.recovery and self.adb('shell', 'getprop', 'ro.kernel.qemu') != '1':
+            raise RuntimeError('Recovery fixture requires an emulator')
         # A newly booted hosted emulator can spend longer optimizing the APK.
         # Keep the UI/capture deadlines unchanged; allow extra install time only.
         self.adb('install', '-r', self.args.apk, timeout=120)
@@ -276,10 +352,11 @@ class Smoke:
         self.wait(self.connect, 'debug WebView CDP', timeout=60)
         self.wait(lambda: self.evaluate(TRACE), 'Tauri bridge')
         first = self.recording(pause=True)
-        self.click('[data-back]')
         second = self.recording()
         assert first != second, 'Second capture reused the previous session'
         print('PASS: real UI start/screen-off/home/pause/resume/stop/restart; native journal, PCM WAV, foreground and crash checks')
+        if self.args.recovery:
+            self.recovery()
 
     def diagnostics(self):
         if self.socket:
@@ -299,6 +376,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--apk', required=True)
     parser.add_argument('--serial')
+    parser.add_argument('--recovery', action='store_true', help='Also interrupt and resume a long save (emulator only)')
     parser.add_argument('--package', default='com.bubaley.speechdesk')
     parser.add_argument('--output', default='android-runtime-results')
     args = parser.parse_args()

@@ -517,122 +517,165 @@ pub async fn org_enqueue_record(
     title: Option<String>,
     source: Option<String>,
 ) -> Result<worker::JobView, String> {
-    blocking(move || {
-        super::validate_destination(&super::read_connections()?, &destination)?;
-        let root = crate::base()?;
-        let (entry, transcript, segments) = {
-            let _history = crate::history_lock()?;
-            let entry = crate::records::read_history_at(&root)?
-                .into_iter()
-                .find(|entry| entry.id == id)
-                .ok_or("errors.recordMissing")?;
-            let transcript = if move_local {
-                None
-            } else {
-                entry
-                    .output_path
-                    .as_ref()
-                    .and_then(|path| fs::read_to_string(path).ok())
-                    .filter(|text| !text.trim().is_empty())
-            };
-            let segments = match (&transcript, &entry.output_path) {
-                (Some(text), Some(path)) => crate::records::read_phrases(Path::new(path), text),
-                _ => Vec::new(),
-            };
-            (entry, transcript, segments)
+    blocking(move || enqueue_record(id, destination, move_local, title, source, None)).await
+}
+
+pub(crate) fn enqueue_capture(
+    id: String,
+    destination: Destination,
+    client_id: &str,
+) -> Result<(), String> {
+    let client_id = uuid::Uuid::parse_str(client_id)
+        .map_err(|_| "errors.orgInvalid")?
+        .to_string();
+    enqueue_record(
+        id,
+        destination,
+        true,
+        None,
+        Some("recording".into()),
+        Some(client_id),
+    )
+    .map(|_| ())
+}
+
+fn enqueue_record(
+    id: String,
+    destination: Destination,
+    move_local: bool,
+    title: Option<String>,
+    source: Option<String>,
+    capture_id: Option<String>,
+) -> Result<worker::JobView, String> {
+    super::validate_destination(&super::read_connections()?, &destination)?;
+    let root = crate::base()?;
+    let (entry, transcript, segments) = {
+        let _history = crate::history_lock()?;
+        let entry = crate::records::read_history_at(&root)?
+            .into_iter()
+            .find(|entry| entry.id == id)
+            .ok_or("errors.recordMissing")?;
+        let transcript = if move_local {
+            None
+        } else {
+            entry
+                .output_path
+                .as_ref()
+                .and_then(|path| fs::read_to_string(path).ok())
+                .filter(|text| !text.trim().is_empty())
         };
-        // Copying twice to the same organization returns the first copy.
-        if !move_local {
-            let _lock = super::lock();
-            if let Some(existing) = super::read_queue()?.iter().find(|job| {
-                job.local_record_id.as_deref() == Some(id.as_str())
-                    && job.organization_id == destination.organization_id
-                    && job.phase != Phase::Failed
-            }) {
-                return Ok(worker::view(existing));
-            }
-        }
-        let source_path = Path::new(&entry.input_path);
-        let size = fs::metadata(source_path)
-            .map_err(|_| "errors.audioRead")?
-            .len();
-        if size == 0 {
-            return Err("errors.audioRead".into());
-        }
-        let extension = extension_of(source_path);
-        let client_id = uuid::Uuid::new_v4().to_string();
-        let pending = super::pending_dir()?.join(format!("{client_id}.{extension}"));
-        if fs::hard_link(source_path, &pending).is_err() {
-            if let Err(error) = fs::copy(source_path, &pending) {
-                let _ = fs::remove_file(&pending);
-                return Err(format!("errors.orgStore|{error}"));
-            }
-        }
-        let display = crate::record_name_title(&entry.name);
-        let job = Job {
-            client_id: client_id.clone(),
-            connection_id: destination.connection_id.clone(),
-            organization_id: destination.organization_id.clone(),
-            title: title
-                .filter(|t| !t.trim().is_empty())
-                .map(|t| t.trim().chars().take(200).collect()),
-            display_name: display.clone(),
-            recorded_at: entry.created_at,
-            duration_ms: entry
-                .duration_seconds
-                .filter(|s| s.is_finite() && *s > 0.0)
-                .map(|s| (s * 1000.0) as u64),
-            source: match source.as_deref() {
-                Some("import") => "import".into(),
-                _ if cfg!(target_os = "android") => "android".into(),
-                _ => "desktop".into(),
-            },
-            original_filename: format!("{display}.{extension}"),
-            mime: super::mime_for(&extension).into(),
-            size,
-            file: pending.clone(),
-            project_id: destination.project_id.clone(),
-            visibility: destination.visibility.clone(),
-            transcription_model: transcript.as_ref().and(entry.model.clone()),
-            transcript_text: transcript,
-            transcript_segments: segments,
-            local_record_id: (!move_local).then(|| id.clone()),
-            phase: Phase::Queued,
-            remote_id: None,
-            multipart: None,
-            single_done: false,
-            parts: Default::default(),
-            attempts: 0,
-            next_attempt_at: 0,
-            error: None,
-            waiting_network: false,
-            created_at: super::now_ms(),
-            finished_at: None,
-            omit_parts: false,
+        let segments = match (&transcript, &entry.output_path) {
+            (Some(text), Some(path)) => crate::records::read_phrases(Path::new(path), text),
+            _ => Vec::new(),
         };
+        (entry, transcript, segments)
+    };
+    // Copying twice to the same organization returns the first copy.
+    if !move_local {
+        let _lock = super::lock();
+        if let Some(existing) = super::read_queue()?.iter().find(|job| {
+            job.local_record_id.as_deref() == Some(id.as_str())
+                && job.organization_id == destination.organization_id
+                && job.phase != Phase::Failed
+        }) {
+            return Ok(worker::view(existing));
+        }
+    }
+    let source_path = Path::new(&entry.input_path);
+    let size = fs::metadata(source_path)
+        .map_err(|_| "errors.audioRead")?
+        .len();
+    if size == 0 {
+        return Err("errors.audioRead".into());
+    }
+    let extension = extension_of(source_path);
+    // If the process died between committing the upload and retiring the local
+    // entry, keep both copies. Never restart or overwrite that upload.
+    if let Some(client_id) = &capture_id {
+        let _lock = super::lock();
+        if let Some(existing) = super::read_queue()?
+            .iter()
+            .find(|job| &job.client_id == client_id)
         {
-            let _lock = super::lock();
-            let mut jobs = super::read_queue()?;
-            jobs.push(job.clone());
-            if let Err(error) = super::write_queue(&jobs) {
-                let _ = fs::remove_file(&pending);
-                return Err(error);
+            return Ok(worker::view(existing));
+        }
+    }
+    let client_id = capture_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let pending = super::pending_dir()?.join(format!("{client_id}.{extension}"));
+    // A previous attempt can leave a hard link here before queue.json commits.
+    // Copying over that link would truncate the archived input itself.
+    if pending.exists() {
+        fs::remove_file(&pending).map_err(|e| format!("errors.orgStore|{e}"))?;
+    }
+    if fs::hard_link(source_path, &pending).is_err() {
+        if let Err(error) = fs::copy(source_path, &pending) {
+            let _ = fs::remove_file(&pending);
+            return Err(format!("errors.orgStore|{error}"));
+        }
+    }
+    let display = crate::record_name_title(&entry.name);
+    let job = Job {
+        client_id: client_id.clone(),
+        connection_id: destination.connection_id.clone(),
+        organization_id: destination.organization_id.clone(),
+        title: title
+            .filter(|t| !t.trim().is_empty())
+            .map(|t| t.trim().chars().take(200).collect()),
+        display_name: display.clone(),
+        recorded_at: entry.created_at,
+        duration_ms: entry
+            .duration_seconds
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .map(|s| (s * 1000.0) as u64),
+        source: match source.as_deref() {
+            Some("import") => "import".into(),
+            _ if cfg!(target_os = "android") => "android".into(),
+            _ => "desktop".into(),
+        },
+        original_filename: format!("{display}.{extension}"),
+        mime: super::mime_for(&extension).into(),
+        size,
+        file: pending.clone(),
+        project_id: destination.project_id.clone(),
+        visibility: destination.visibility.clone(),
+        transcription_model: transcript.as_ref().and(entry.model.clone()),
+        transcript_text: transcript,
+        transcript_segments: segments,
+        local_record_id: (!move_local).then(|| id.clone()),
+        phase: Phase::Queued,
+        remote_id: None,
+        multipart: None,
+        single_done: false,
+        parts: Default::default(),
+        attempts: 0,
+        next_attempt_at: 0,
+        error: None,
+        waiting_network: false,
+        created_at: super::now_ms(),
+        finished_at: None,
+        omit_parts: false,
+    };
+    {
+        let _lock = super::lock();
+        let mut jobs = super::read_queue()?;
+        jobs.push(job.clone());
+        if let Err(error) = super::write_queue(&jobs) {
+            let _ = fs::remove_file(&pending);
+            return Err(error);
+        }
+    }
+    if move_local {
+        // The queued copy now owns the audio; a failure here only leaves a duplicate.
+        if let Ok(_history) = crate::history_lock() {
+            if crate::records::delete_entries_at(&root, Some(&id)).is_ok() {
+                crate::resume::remove(&root, &id);
             }
         }
-        if move_local {
-            // The queued copy now owns the audio; a failure here only leaves a duplicate.
-            if let Ok(_history) = crate::history_lock() {
-                if crate::records::delete_entries_at(&root, Some(&id)).is_ok() {
-                    crate::resume::remove(&root, &id);
-                }
-            }
-        }
-        let view = worker::view(&job);
-        super::emit("org-upload", view.clone());
-        worker::kick();
-        Ok(view)
-    })
-    .await
+    }
+    let view = worker::view(&job);
+    super::emit("org-upload", view.clone());
+    worker::kick();
+    Ok(view)
 }
 
 #[tauri::command]
@@ -765,6 +808,7 @@ pub async fn org_keep_local(
             job.file.to_string_lossy().into_owned(),
             Some(name),
             configuration,
+            None,
             None,
         )?;
         remove_job(&client_id)?;

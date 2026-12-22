@@ -20,7 +20,7 @@ import java.util.Locale
 class UploadService : Service() {
     companion object {
         const val CHANNEL = "hearfolio-uploads"
-        const val NOTIFICATION = 4103
+        const val NOTIFICATION = 4106
         const val UPDATE = "hearfolio.upload.UPDATE"
         @Volatile var running = false
         // A start was requested but onStartCommand has not run yet. A quick

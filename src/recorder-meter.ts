@@ -70,7 +70,10 @@ export class NativeRecordingOrder {
     if(revision!==undefined&&revision<this.revision)return false;
     if(this.starting){
       const confirmedEnd=this.startConfirmed&&['stopping','finished','error','idle','cancelled'].includes(payload.state||'')&&revision!==undefined;
-      if((!live&&!confirmedEnd)||!payload.path||payload.path===this.path||(revision!==undefined&&revision<=this.revision))return false;
+      // A quick notification stop may already have been acknowledged by Rust.
+      const cleared=confirmedEnd&&payload.state==='idle'&&!payload.path;
+      if((!live&&!confirmedEnd)||(!cleared&&(!payload.path||payload.path===this.path))||(revision!==undefined&&revision<=this.revision))return false;
+      if(cleared)this.path='';
       this.starting=false;
     }else if(payload.path&&this.path&&payload.path!==this.path){
       if(!active||revision===undefined||revision<=this.revision)return false;

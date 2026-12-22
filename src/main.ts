@@ -1,3 +1,4 @@
+import {RecordingSaves, type SaveSnapshot} from './recording-saves';
 import {recordNameParts, renamedRecordTitle} from './record-name';
 import {normalizeAudioCatalog, readAudioCatalog, saveAudioCatalog} from './cloud-catalog';
 import {RecorderEnvelope,NativeRecordingOrder,NativeRecorderClock,RecordingSnapshotPoll} from './recorder-meter';
@@ -13,7 +14,7 @@ import {renderSettings, initialSettingsDraft, mergeSettingsDraft, hasSettingsCha
 import {recordingInputLevel, call, pickAudio, startAudioRecording, stopAudioRecording, cancelAudioRecording, discardAudioRecording, exportText, subscribe, subscribeAudioDrop, registerPreviewFile, audioSource, shareAudio, shareText, saveAudio, prepareNativePlayback, nativePlaybackState, playNativePlayback, pauseNativePlayback, seekNativePlayback, releaseNativePlayback, type NativePlayerState, type PartialTextEvent, type CloudResume, openExternal, openAndroidBatterySettings, pickStorageParent, loadRuntimePlatform, previewCapabilities, appVersion, checkDesktopUpdate, latestAndroidRelease, restartApp, isNewerVersion, preview, listLooseRecordings, adoptLooseRecording, exportLooseRecording, type LooseRecording, type AudioSelection, type Entry, type Progress, type QueueEvent, type QueueItem, type Settings, type CloudModel, type RecognitionConfig, type RuntimeCapabilities, type AndroidRelease, type AppUpdate} from './api';
 import {icon, escapeHtml as esc} from './icons';
 import {installSelects} from './select';
-import {initOrg, bindOrg, sourceTabsHtml, isCloudSource, cloudListHtml, cloudDetailHtml, closeDetail as closeOrgDetail, detailTitle as orgDetailTitle, detailToolsHtml as orgDetailToolsHtml, destinationChipHtml, destinationDockHtml, afterImport as orgAfterImport, copyToOrganization, hasOrganizations, orgSettingsHtml} from './org';
+import {initOrg, bindOrg, showRecordingDestination, sourceTabsHtml, isCloudSource, cloudListHtml, cloudDetailHtml, closeDetail as closeOrgDetail, detailTitle as orgDetailTitle, detailToolsHtml as orgDetailToolsHtml, destinationChipHtml, destinationDockHtml, afterImport as orgAfterImport, copyToOrganization, hasOrganizations, orgSettingsHtml} from './org';
 import {transcriptParagraphs, speakerNames,  transcriptPlainText,  activeSegmentIndex, type Segment as Phrase} from './transcript';
 import {timedListHtml} from './timed-transcript';
 import {tr, locale, countLabel, errorText, setLanguage, currentLanguage, type LanguagePreference} from './i18n';
@@ -90,12 +91,14 @@ function bannerLine():string{
 }
 // Records whose cloud transcription stopped part-way; their finished segments are kept on disk.
 let unfinished=new Map<string,{done:number;total:number}>();
-// Startup recovery of an interrupted recording can take a while (the audio is compacted before archiving).
-let restoring=false;
-// Android: until startup has read the native recorder and operation state, a
-// capture must not start (it could race a session being restored). Keep the
-// controls disabled from the first frame instead of enabling them and then
-// disabling them again once the restore takes long enough to show a banner.
+const saves=new RecordingSaves();
+let showSaving=false,saveTimer:ReturnType<typeof setTimeout>|null=null;
+function archiveSaving(){
+  if(!saves.pending.length)return false;
+  notice(say('Дождитесь сохранения аудио.','Wait for the audio to finish saving.'));
+  return true;
+}
+// Only the first native microphone check gates starting another recording.
 let nativeRecovery=false;
 async function refreshResume(id:string){
   await refreshUnfinished();
@@ -258,7 +261,7 @@ function paintProgress(now:number){
   document.querySelectorAll('#progress .progress-percent').forEach(label=>{if(label.textContent!==whole)label.textContent=whole;});
   document.querySelector<HTMLElement>('.stage-wave')?.style.setProperty('--progress',`${value.toFixed(2)}%`);
   refreshChips();
-  const banner=document.querySelector('.job-banner small'),stage=bannerLine();if(banner&&banner.textContent!==stage)banner.textContent=stage;
+  const banner=document.querySelector('.job-banner[data-history] small'),stage=bannerLine();if(banner&&banner.textContent!==stage)banner.textContent=stage;
 }
 let recordingPausedAt=0,recordingPausedMillis=0;
 document.documentElement.dataset.theme=theme;
@@ -268,7 +271,7 @@ const dateLabel=(timestamp:number)=>new Date(timestamp).toLocaleDateString(local
 const audioFormats='MP3, M4A, WAV, AAC, FLAC, OGG, MP4';
 const recordCount=(count:number)=>countLabel(count,'record');
 const say=settingsLabel;
-const disabled=()=>busy||restoring||nativeRecovery||platform.os==='unknown'?'disabled':'';
+const disabled=()=>busy||nativeRecovery||platform.os==='unknown'?'disabled':'';
 const deviceSystemLanguage=()=>((navigator.languages?.[0]||navigator.language).toLowerCase().startsWith('ru')?'ru':'en') as 'ru'|'en';
 const applyLanguagePreference=()=>setLanguage(settings.language,platform.mobile?deviceSystemLanguage():settings.systemLanguage);
 const words=()=>text.trim()?text.trim().split(/\s+/).length:0;
@@ -400,7 +403,7 @@ function updateProgress() {
   const percent=progressPercent(),wave=document.querySelector<HTMLElement>('.stage-wave');
   if(wave){wave.style.setProperty('--progress',`${percent??0}%`);wave.classList.toggle('indeterminate',transcribing()&&percent===null);}
     refreshChips();
-  const banner=document.querySelector('.job-banner small');if(banner)banner.textContent=bannerLine();
+  const banner=document.querySelector('.job-banner[data-history] small');if(banner)banner.textContent=bannerLine();
 }
 function bindOperationCancel(){document.querySelector('#cancel-operation')?.addEventListener('click',()=>{void cancelNativeOperation();});}
 async function cancelNativeOperation(){
@@ -445,6 +448,7 @@ function historyResults():string {
   const entries=history.filter(entry=>entry.name.toLocaleLowerCase().includes(search.toLocaleLowerCase()));
   if (loading) return `<div class="list-empty"><span class="spinner"></span>${tr('Загружаем записи…')}</div>`;
   if (historyError) return `<div class="list-empty">${esc(historyError)}<button class="text-button" id="retry-history">${tr('Повторить')}</button></div>`;
+  if (!entries.length&&saves.pending.length&&!search)return '';
   if (!entries.length) return search?`<div class="list-empty">${tr('Записи не найдены')}</div>`:`<div class="list-empty first-run"><span class="empty-symbol" aria-hidden="true">${icon('wave')}</span><strong>${tr('Пока пусто')}</strong><span>${tr(platform.audioRecording?'Запишите разговор или добавьте файл — здесь появятся аудио и текст.':'Добавьте аудиофайл — здесь появятся аудио и текст.')}</span></div>`;
   return historyItems(entries);
 }
@@ -456,7 +460,7 @@ function archiveNavHtml():string {return `<button class="nav-item ${view==='arch
 function sidebarHtml():string {
   if(platform.mobile)return '';
   const locked=recordingPhase!=='idle'||busy||nativeRecovery||platform.os==='unknown';
-  return `<aside class="sidebar" aria-label="${tr('Записи')}"><div class="sidebar-chrome" data-tauri-drag-region><button class="icon-button" id="collapse" title="${tr('Скрыть список')} · ⌘B" aria-label="${tr('Скрыть список')}" aria-expanded="true">${icon('panel')}</button></div><div class="sidebar-body"><button class="brand" id="new" title="${tr('Новая запись')} · ⌘N" ${locked?'disabled':''}>${brandHtml()}</button><div class="sidebar-actions">${platform.audioRecording?recordingElsewhere()?recordingReturnHtml():`<button class="record-cta" id="quick-record" ${locked?'disabled':''}><span class="record-dot" aria-hidden="true"></span>${tr('Записать')}</button>`:''}<button class="secondary import-cta" data-choose title="${tr('Открыть аудиофайл')} · ⌘O" ${locked?'disabled':''}>${icon('upload')}<span>${tr('Файл')}</span></button></div>${sourceTabsHtml()}${history.length>3||search||isCloudSource()?searchFieldHtml():''}<div class="record-list" id="history-results">${historyResults()}</div><nav class="sidebar-nav" aria-label="${tr('Приложение')}">${archiveNavHtml()}${desktopModelsNav()}<button class="nav-item ${view==='settings'||view==='rules'?'active':''}" data-view="settings">${icon('settings')}<span>${tr('Настройки')}</span></button><button class="icon-button" data-theme title="${theme==='dark'?tr("Светлая тема"):tr("Тёмная тема")}" aria-label="${theme==='dark'?tr("Светлая тема"):tr("Тёмная тема")}">${icon(theme==='dark'?'sun':'moon')}</button></nav></div></aside>`;
+  return `<aside class="sidebar" aria-label="${tr('Записи')}"><div class="sidebar-chrome" data-tauri-drag-region><button class="icon-button" id="collapse" title="${tr('Скрыть список')} · ⌘B" aria-label="${tr('Скрыть список')}" aria-expanded="true">${icon('panel')}</button></div><div class="sidebar-body"><button class="brand" id="new" title="${tr('Новая запись')} · ⌘N" ${locked?'disabled':''}>${brandHtml()}</button><div class="sidebar-actions">${platform.audioRecording?recordingElsewhere()?recordingReturnHtml():`<button class="record-cta" id="quick-record" ${locked?'disabled':''}><span class="record-dot" aria-hidden="true"></span>${tr('Записать')}</button>`:''}<button class="secondary import-cta" data-choose title="${tr('Открыть аудиофайл')} · ⌘O" ${locked?'disabled':''}>${icon('upload')}<span>${tr('Файл')}</span></button></div>${saveStatusHtml()}${sourceTabsHtml()}${history.length>3||search||isCloudSource()?searchFieldHtml():''}<div class="record-list" id="history-results">${historyResults()}</div><nav class="sidebar-nav" aria-label="${tr('Приложение')}">${archiveNavHtml()}${desktopModelsNav()}<button class="nav-item ${view==='settings'||view==='rules'?'active':''}" data-view="settings">${icon('settings')}<span>${tr('Настройки')}</span></button><button class="icon-button" data-theme title="${theme==='dark'?tr("Светлая тема"):tr("Тёмная тема")}" aria-label="${theme==='dark'?tr("Светлая тема"):tr("Тёмная тема")}">${icon(theme==='dark'?'sun':'moon')}</button></nav></div></aside>`;
 }
 // While a recording runs elsewhere in the app, the record button turns into a way back to it.
 const recordingElsewhere=()=>recordingPhase!=='idle'&&view!=='work';
@@ -548,10 +552,18 @@ function nativePlayerHtml():string {
   const duration=playerState.duration||active?.durationSeconds||0;
   return `<div class="native-player" aria-label="${tr('Прослушать ')}${esc(active?.name||'')}"><button type="button" id="native-play" class="play-button" aria-label="${tr(playerState.playing?'Пауза':'Воспроизвести')}" ${playerLoading||playerError?'disabled':''}>${playerLoading?'<span class="spinner"></span>':icon(playerState.playing?'pause':'play')}</button><div class="player-track"><input type="range" id="native-seek" min="0" max="${Math.max(duration,1)}" value="${playerState.currentTime}" step="0.1" aria-label="${tr('Позиция воспроизведения')}" ${playerLoading||playerError||!duration?'disabled':''}><div><span id="native-position">${formatTime(playerState.currentTime)}</span><span id="native-duration">${duration?formatTime(duration):'—'}</span></div></div></div>${playerError?`<div class="player-error" role="alert"><span>${esc(playerError)}</span><button type="button" class="text-button" id="retry-playback">${tr('Повторить')}</button></div>`:''}`;
 }
+function saveStatusHtml(){
+  const count=saves.pending.length;
+  if(count&&showSaving){
+    const title=count===1?say('Сохраняем запись','Saving recording'):say(`Сохраняем записи · ${count}`,`Saving recordings · ${count}`);
+    return `<div class="job-banner save-status" role="status"><span class="spinner" aria-hidden="true"></span><span><strong>${title}</strong><small>${say('Можно начать следующую','You can start another recording')}</small></span></div>`;
+  }
+  if(loose.length&&view!=='archive')return `<button class="job-banner save-status" data-view="archive">${icon('archive')}<span><strong>${say('Аудио в архиве','Audio in Archive')} · ${loose.length}</strong><small>${say('Сохранить или экспортировать','Save or export')}</small></span>${icon('chevron')}</button>`;
+  return '';
+}
 function homeHtml():string {
   const jobId=runningJob()?.id||jobRecord(),job=jobId?history.find(entry=>entry.id===jobId):null;
-  const restoreBanner=restoring?`<div class="job-banner" role="status"><span class="spinner"></span><span><strong>${tr('Восстанавливаем запись…')}</strong><small>${tr('Аудио сохранено. Это займёт немного времени.')}</small></span></div>`:'';
-  return `<section class="home">${restoreBanner}${job?`<button class="job-banner" data-history="${esc(job.id)}"><span class="spinner"></span><span><strong>${esc(displayName(job))}</strong><small>${esc(bannerLine())}</small></span>${icon('chevron')}</button>`:''}${sourceTabsHtml()}${history.length>5||search||isCloudSource()?searchFieldHtml():''}<div class="record-list" id="history-results">${historyResults()}</div></section><div class="home-dock"><button class="dock-side" data-choose ${disabled()}>${icon('upload')}<span>${tr('Файл')}</span></button>${platform.audioRecording?recordOrbHtml('quick-record',tr('Начать запись')):''}${destinationDockHtml()||'<span class="dock-side" aria-hidden="true"></span>'}</div>`;
+  return `<section class="home">${saveStatusHtml()}${job?`<button class="job-banner" data-history="${esc(job.id)}"><span class="spinner"></span><span><strong>${esc(displayName(job))}</strong><small>${esc(bannerLine())}</small></span>${icon('chevron')}</button>`:''}${sourceTabsHtml()}${history.length>5||search||isCloudSource()?searchFieldHtml():''}<div class="record-list" id="history-results">${historyResults()}</div></section><div class="home-dock"><button class="dock-side" data-choose ${disabled()}>${icon('upload')}<span>${tr('Файл')}</span></button>${platform.audioRecording?recordOrbHtml('quick-record',tr('Начать запись')):''}${destinationDockHtml()||'<span class="dock-side" aria-hidden="true"></span>'}</div>`;
 }
 function modelsHtml():string {
   const installationCommand=platform.os==='linux'?'sudo apt install ffmpeg':'brew install ffmpeg whisper.cpp';
@@ -565,21 +577,28 @@ function archiveHtml():string {
   const looseItems=loose.map(item=>`<article class="archive-item"><div class="archive-item-head"><div class="archive-item-title"><strong>${esc(recordNameParts(looseName(item),item.path).title)}</strong>${detail(`<span class="archive-status failed">${tr('Не обработана')}</span>`,[dateLabel(item.createdAt),item.durationSeconds?formatTime(item.durationSeconds):'',sizeLabel(item.sizeBytes)])}</div></div><div class="archive-item-actions"><button type="button" class="primary" data-loose-retry="${esc(item.path)}" ${locked}>${icon('history')}<span>${tr('Повторить')}</span></button><span class="archive-item-tools">${platform.mobile?`<button type="button" class="icon-button" data-loose-share="${esc(item.path)}" aria-label="${tr('Поделиться')}" title="${tr('Поделиться')}" ${locked}>${icon('share')}</button>`:''}<button type="button" class="icon-button" data-loose-save="${esc(item.path)}" aria-label="${tr('Сохранить аудио')}" title="${tr('Сохранить аудио')}" ${locked}>${icon('download')}</button><button type="button" class="icon-button danger" data-loose-delete="${esc(item.path)}" aria-label="${tr('Удалить запись')}" title="${tr('Удалить запись')}" ${locked}>${icon('trash')}</button></span></div></article>`).join('');
   const failed=looseLoading&&!loose.length?`<div class="list-empty"><span class="spinner"></span>${tr('Ищем необработанные записи…')}</div>`:looseError?`<div class="list-empty" role="alert">${esc(looseError)}<button class="text-button" id="retry-loose">${tr('Повторить')}</button></div>`:looseItems?`<p class="archive-hint">${tr('Обработка этих записей не завершилась. Аудио сохранено: повторите обработку или выгрузите файл.')}</p>${looseItems}`:'';
   const saved=history.map(entry=>`<article class="archive-item"><div class="archive-item-head"><div class="archive-item-title"><strong title="${esc(entry.name)}">${esc(displayName(entry))}</strong>${detail(jobRecord()===entry.id?recordStateHtml(entry):`<span class="archive-status ${entry.outputPath?'done':unfinished.has(entry.id)?'paused':''}">${entry.outputPath?tr('Расшифрована'):unfinished.has(entry.id)?`${tr('Не завершена')} · ${unfinished.get(entry.id)!.done}/${unfinished.get(entry.id)!.total}`:tr('Без текста')}</span>`,[dateLabel(entry.createdAt),entry.durationSeconds?formatTime(entry.durationSeconds):'',entry.sizeBytes?sizeLabel(entry.sizeBytes):''])}</div></div><div class="archive-item-actions"><button type="button" class="secondary" data-history="${esc(entry.id)}" ${busy&&jobRecord()!==entry.id?'disabled':''}><span>${tr(entry.outputPath?'Открыть':unfinished.has(entry.id)?'Продолжить':'Расшифровать')}</span></button><span class="archive-item-tools">${platform.mobile?`<button type="button" class="icon-button" data-archive-share="${esc(entry.id)}" aria-label="${tr('Поделиться')}" title="${tr('Поделиться')}" ${locked}>${icon('share')}</button>`:''}<button type="button" class="icon-button" data-archive-save="${esc(entry.id)}" aria-label="${tr('Сохранить аудио')}" title="${tr('Сохранить аудио')}" ${locked}>${icon('download')}</button></span></div></article>`).join('');
-  return `<div class="page-heading"><div><h1>${tr('Архив')}</h1><p>${tr('Все записи на этом устройстве и статус их обработки.')}</p></div></div>${failed?`<section class="archive-section"><h2>${tr('Не обработаны')}${loose.length?` <small>${loose.length}</small>`:''}</h2>${failed}</section>`:''}<section class="archive-section"><h2>${tr('В архиве')}${history.length?` <small>${history.length}</small>`:''}</h2>${historyError?`<div class="list-empty">${esc(historyError)}<button class="text-button" id="retry-history">${tr('Повторить')}</button></div>`:saved||`<div class="list-empty first-run"><span class="empty-symbol" aria-hidden="true">${icon('archive')}</span><strong>${tr('Пока пусто')}</strong><span>${tr('Здесь появятся все записи с этого устройства.')}</span></div>`}</section>`;
+  return `<div class="page-heading"><div><h1>${tr('Архив')}</h1><p>${tr('Все записи на этом устройстве и статус их обработки.')}</p></div></div>${platform.mobile?saveStatusHtml():''}${failed?`<section class="archive-section"><h2>${tr('Не обработаны')}${loose.length?` <small>${loose.length}</small>`:''}</h2>${failed}</section>`:''}<section class="archive-section"><h2>${tr('В архиве')}${history.length?` <small>${history.length}</small>`:''}</h2>${historyError?`<div class="list-empty">${esc(historyError)}<button class="text-button" id="retry-history">${tr('Повторить')}</button></div>`:saved||`<div class="list-empty first-run"><span class="empty-symbol" aria-hidden="true">${icon('archive')}</span><strong>${tr('Пока пусто')}</strong><span>${tr('Здесь появятся все записи с этого устройства.')}</span></div>`}</section>`;
 }
-async function refreshLoose(){
+let looseRevision=0;
+async function refreshLoose(quiet=false){
+  const revision=++looseRevision;
   if(platform.os==='unknown')return;
-  looseLoading=true;if(view==='archive')render();
-  try{loose=(await listLooseRecordings()).sort((left,right)=>right.createdAt-left.createdAt);looseError='';}
-  catch(error){looseError=errorText(error);}
-  finally{looseLoading=false;render();}
+  looseLoading=true;if(!quiet&&view==='archive')render();
+  try{const items=await listLooseRecordings();if(revision!==looseRevision)return;loose=items.sort((left,right)=>right.createdAt-left.createdAt);looseError='';}
+  catch(error){if(revision===looseRevision)looseError=errorText(error);}
+  finally{if(revision===looseRevision){looseLoading=false;if(!quiet)render();}}
 }
 async function retryLoose(path:string){
   const item=loose.find(candidate=>candidate.path===path);if(!item||looseLocked())return;
+  if(!preview){
+    try{await call('adopt_loose_recording',{path,retryName:looseName(item)});void syncSaves();}
+    catch(error){notice(errorText(error),true);}
+    await refreshLoose();return;
+  }
   if(active&&!await newRecord())return;
   try{await adoptLooseRecording(path);}catch(error){notice(errorText(error),true);await refreshLoose();return;}
   if(pendingRecording?.path===path)pendingRecording=null;
-  const imported=await importSelection({path,name:looseName(item)});
+  const imported=await importSelection({path,name:looseName(item)},'recovered');
   if(!imported)view='archive';
   await refreshLoose();
 }
@@ -623,7 +642,7 @@ function updatesHtml():string {
   if(platform.os!=='android'&&platform.os!=='macos'&&platform.os!=='linux'&&platform.os!=='windows')return `<p>${tr('Обновления на этой платформе недоступны.')}</p>`;
   if(updateInstalled)return `<p>${tr('Обновление установлено. Перезапустите приложение, когда закончите работу.')}</p><button type="button" class="secondary" id="restart-update" ${busy||archiveBusy(jobs)?'disabled':''}>${tr('Перезапустить приложение')}</button>`;
   const version=pendingUpdate?.version||androidRelease?.version;
-  return `<p>${platform.mobile?tr('На Android обновление устанавливается вручную из APK. Ваш архив останется в приложении.'):tr('Обновления проверяются автоматически. Установка и перезапуск выполняются по вашему запросу.')}</p>${version?`<div class="update-offer"><span>${tr('Доступно обновление')} <strong>${esc(version)}</strong></span><button type="button" class="secondary" id="install-update" ${busy||updateChecking||(!platform.mobile&&archiveBusy(jobs))?'disabled':''}>${tr(platform.mobile?'Открыть APK':'Установить обновление')}</button></div>`:''}${updateError?`<p class="update-error" role="alert">${esc(tr(updateError))}</p>`:updateChecked&&!version?`<p class="update-checked">${tr('Установлена последняя версия')}</p>`:''}<button type="button" class="text-button" id="check-update" ${busy||updateChecking?'disabled':''}>${tr(updateChecking?'Проверяем обновления…':'Проверить обновления')}</button>`;
+  return `<p>${platform.mobile?tr('На Android обновление устанавливается вручную из APK. Ваш архив останется в приложении.'):tr('Обновления проверяются автоматически. Установка и перезапуск выполняются по вашему запросу.')}</p>${version?`<div class="update-offer"><span>${tr('Доступно обновление')} <strong>${esc(version)}</strong></span><button type="button" class="secondary" id="install-update" ${busy||updateChecking||saves.pending.length||(!platform.mobile&&archiveBusy(jobs))?'disabled':''}>${tr(platform.mobile?'Открыть APK':'Установить обновление')}</button></div>`:''}${updateError?`<p class="update-error" role="alert">${esc(tr(updateError))}</p>`:updateChecked&&!version?`<p class="update-checked">${tr('Установлена последняя версия')}</p>`:''}<button type="button" class="text-button" id="check-update" ${busy||updateChecking?'disabled':''}>${tr(updateChecking?'Проверяем обновления…':'Проверить обновления')}</button>`;
 }
 function refreshUpdateUi() {
   const section=document.querySelector('#about-updates');if(section){section.innerHTML=updatesHtml();bindUpdates();}
@@ -646,7 +665,7 @@ async function checkUpdates(manual=false) {
   finally{updateChecking=false;refreshUpdateUi();}
 }
 async function installUpdate() {
-  if(busy||updateChecking||(!platform.mobile&&archiveBusy(jobs)))return;
+  if(busy||updateChecking||archiveSaving()||(!platform.mobile&&archiveBusy(jobs)))return;
   if(platform.mobile){if(androidRelease)await openExternal(androidRelease.url).catch(error=>notice(errorText(error),true));return;}
   if(!pendingUpdate)return;
   const selected=pendingUpdate;
@@ -660,6 +679,7 @@ async function installUpdate() {
 }
 async function restartAfterUpdate(requireUpdate=true) {
   if(busy||(requireUpdate&&!updateInstalled)||!['macos','linux','windows'].includes(platform.os))return;
+  if(archiveSaving())return;
   if(archiveBusy(jobs)){notice(tr('Дождитесь окончания расшифровок: после этого можно перезапустить приложение.'),true);return;}
   if(!await mayLeaveSettings()||!await mayReplaceRecord())return;
   if(!await confirmAction(tr('Перезапустить приложение?'),tr('Текущая работа будет завершена. Сохранённые записи останутся в архиве.'),tr('Перезапустить'),false))return;
@@ -875,6 +895,7 @@ async function persist(token?:string,snapshot:{language:LanguagePreference;openr
 }
 async function changeStorage() {
   if(busy||!platform.customStorage)return;
+  if(archiveSaving())return;
   if(archiveBusy(jobs)){notice(tr('Дождитесь окончания расшифровок: после этого можно перенести архив.'),true);return;}
   try{
     const parent=await pickStorageParent(settings.storageParent);if(!parent||parent===settings.storageParent)return;
@@ -1004,21 +1025,34 @@ async function stopRecording(){
     if(!await confirmAction(say('Завершить запись?','Finish recording?'),say(`Запись (${recordedLength()}) будет сохранена в архив. Дописать её после этого не получится.`,`The recording (${recordedLength()}) will be saved to the archive. You won't be able to add to it afterwards.`),say('Завершить и сохранить','Finish and save'),false,say('Продолжить запись','Keep recording')))return;
     if(!recorderLive())return;
   }
-  nativeCaptureGeneration++;recordingControlPending=true;recordingPhase='stopping';render();
+  const generation=++nativeCaptureGeneration;recordingControlPending=true;recordingPhase='stopping';render();
   try{
     if(externalRecording){
-      try{await call('recording_quick_control',{action:'stop',path:nativeRecordingPath||undefined});await finishQuickRecording();}
-      catch(error){await syncNativeRecording(true);if(['recording','paused'].includes(recordingPhase))notice(errorText(error),true);}
+      try{await call('recording_quick_control',{action:'stop',path:nativeRecordingPath||undefined});if(generation===nativeCaptureGeneration)returnToRecordings(true);}
+      catch(error){if(generation!==nativeCaptureGeneration)return;await syncNativeRecording(true);if(generation===nativeCaptureGeneration&&['recording','paused'].includes(recordingPhase))notice(errorText(error),true);}
       return;
     }
-    pendingRecording=await stopAudioRecording();recordingPhase='idle';
-    if(!pendingRecording)throw new Error('errors.recordingEmpty');
-    pendingRecording={...pendingRecording,name:recordingName(pendingRecording)};
+    const selected=await stopAudioRecording(recordingName({path:'recording.wav'}),{...(configuration.model.trim()?configuration:settings.lastConfiguration)});
+    if(generation!==nativeCaptureGeneration)return;
+    if(!selected)throw new Error('errors.recordingEmpty');
+    if(!preview){
+      returnToRecordings(false);
+      return;
+    }
+    recordingPhase='idle';
+    pendingRecording={...selected,name:recordingName(selected)};
     await importSelection(pendingRecording,'recording');
   }catch(error){
+    if(generation!==nativeCaptureGeneration)return;
     if(platform.os==='android'&&!preview){await syncNativeRecording(true);render();if(['recording','paused'].includes(recordingPhase))notice(errorText(error),true);}
     else{await cancelAudioRecording().catch(()=>{});recordingPhase='idle';busy=false;render();notice(errorText(error),true);}
-  }finally{recordingControlPending=false;render();}
+  }finally{if(generation===nativeCaptureGeneration){recordingControlPending=false;render();}}
+}
+function returnToRecordings(quick:boolean){
+  nativeCaptureGeneration++;recordingControlPending=false;resetRecorderUi();
+  search='';showRecordingDestination(quick);
+  if(platform.mobile)view='history';else sidebarCollapsed=false;
+  render();void syncSaves();
 }
 async function cancelRecording(){
   if(!recorderLive())return;
@@ -1133,6 +1167,7 @@ async function deleteEntry(id:string) {
   catch(error){notice(`${tr("Не удалось удалить запись: ")}${errorText(error)}`,true);}
 }
 async function clearHistory() {
+  if(archiveSaving())return;
   if(archiveBusy(jobs)){notice(tr('Дождитесь окончания расшифровок: после этого можно очистить архив.'),true);return;}
   if(busy||!await confirmAction(tr("Очистить архив?"),`${tr("Будут удалены все записи из архива (")}${recordCount(history.length)}${tr(") и их расшифровки. Исходные файлы останутся на месте.")}`,tr("Очистить архив")))return;
   try{await call('clear_history');resetPlayback();history=[];active=null;text='';segments=[];outputTab='transcript';resultSaved=false;previousResult=null;render();}
@@ -1256,20 +1291,20 @@ async function initialize() {
   cloudModels=readAudioCatalog(localStorage,settings.openrouterUrl);
   restoreConfiguration(active);render();
   if(configuration.provider==='openrouter'&&cloudModels.length)void loadCloudModels();
-  await Promise.allSettled([refreshHistory(),refreshRuntime()]);ensureRules();await syncQueue();
+  const ready=Promise.allSettled([refreshHistory(),refreshRuntime(),syncQueue()]);
   if(platform.os==='android'){
-    // Reading the recorder state also archives a capture the last session left behind.
-    const slow=setTimeout(()=>{restoring=true;render();},600);
-    try{await syncNativeOperation();await syncNativeRecording();await importQuickRecordings();}
-    finally{clearTimeout(slow);restoring=false;nativeRecovery=false;render();}
-    // Files shared into the app, including copies a previous session did not import yet.
+    try{await syncNativeRecording();}
+    finally{nativeRecovery=false;render();}
+    void syncNativeOperation();
+    await importQuickRecordings();
     void takeSharedAudio();
+  }else if(!preview){
+    try{await call('recover_audio_recordings');}catch(error){notice(errorText(error),true);}
   }
-  // A crash during a desktop recording leaves a repaired WAV in temp; archive it instead of losing it.
-  if(!preview&&['macos','linux','windows'].includes(platform.os)){try{const recovered=await call<AudioSelection[]>('recover_audio_recordings');for(const selection of recovered)await importSelection(selection,'recovered');if(recovered.length)notice(`${tr('Восстановлено записей после сбоя:')} ${recovered.length}`);}catch(error){notice(errorText(error),true);}}
+  await ready;ensureRules();await syncSaves();
   // A transcription cut short by a crash or a forced quit: say so once and offer to continue.
   if(!preview){try{const snapshot=await call<OperationSnapshot>('operation_activity_snapshot');if(snapshot.state==='interrupted'&&snapshot.kind==='transcribe'&&!processing(snapshot.recordId))await consumeNativeOperation(snapshot,true);}catch{/* Nothing to report. */}}
-  await refreshLoose();if(loose.length&&!status)notice(`${tr('Не обработано записей:')} ${loose.length}. ${tr('Они в «Архиве».')}`,true);
+  await refreshLoose();
   if(!preview)void checkUpdates();
 }
 installSelects();
@@ -1335,29 +1370,85 @@ function recordingReceipt(p:NativeRecordingResult){return p.entry?`recording:${p
 const fileName=(path:string)=>path.split(/[\\/]/).pop()||'';
 async function finishNativeRecording(p:NativeRecordingResult){
   const key=JSON.stringify(p),receipt=recordingReceipt(p);
-  if(key===lastNativeRecordingResult||(receipt&&operationHandled(receipt))){if(recordingPhase!=='idle'){resetRecorderUi();render();}return;}
-  lastNativeRecordingResult=key;if(receipt)markOperationHandled(receipt);resetRecorderUi();
-  if(p.entry){
-    pendingRecording=null;
-    if(await orgAfterImport(p.entry,"recording")){await refreshHistory();render();notice(tr("Запись сохранена"));return;}
-    resetPlayback();active=p.entry;restoreConfiguration(p.entry);text='';segments=[];outputTab='transcript';resultSaved=false;previousResult=null;view='work';await refreshHistory();
-    render();if(p.error)reportFailure(`recording:${p.entry.id}`,errorText(p.error));else notice(tr('Запись сохранена'));
-    return;
-  }
-  // A failed save keeps its audio among unprocessed records. Offer to save it again only while that
-  // audio is really there: a result about a file that an import (or an organization upload) already
-  // took, or that was deleted, used to bring back a phantom "unsaved recording" and its error.
-  await refreshLoose();
-  const selection=p.selection,kept=selection&&(looseError||loose.some(item=>fileName(item.path)===fileName(selection.path)))?selection:null;
-  if(selection&&!kept){render();return;}
-  pendingRecording=kept;render();
-  if(p.error)reportFailure(`recording:${fileName(p.path||selection?.path||'')}`,errorText(p.error));else notice(tr('Запись сохранена'));
+  if(key===lastNativeRecordingResult||(receipt&&operationHandled(receipt)))return;
+  lastNativeRecordingResult=key;if(receipt)markOperationHandled(receipt);
+  // Results written by older versions can refer to an already moved or deleted
+  // entry. Never reopen or upload one using the current destination.
+  if(p.entry){void refreshSavedLists();return;}
+  if(recordingPhase!=='idle'){nativeCaptureGeneration++;recordingControlPending=false;resetRecorderUi();render();}
+  const generation=nativeCaptureGeneration;
+  await refreshLoose(true);
+  if(generation!==nativeCaptureGeneration)return;
+  paintSaveLists();
+  if(p.selection&&!looseError)return;
+  if(p.error)reportFailure(`recording:${fileName(p.path||p.selection?.path||'')}`,errorText(p.error));
 }
 subscribe<NativeRecordingResult>('recording-native-finished',p=>{if(nativeRecordingOrder.acceptResult(p))void finishNativeRecording(p);}).catch(()=>{});
-let quickFinishing=false;
-async function finishQuickRecording(){if(quickFinishing)return;quickFinishing=true;try{const entries=await call<Entry[]>('import_quick_recordings');externalRecording=false;recordingPhase='idle';busy=false;if(entries.length){const entry=entries[entries.length-1];if(!active||resultSaved||!text){resetPlayback();active=entry;restoreConfiguration(entry);text='';segments=[];outputTab='transcript';resultSaved=false;previousResult=null;}await refreshHistory();notice(tr('Запись сохранена'));}render();}catch(e){if(!String(e).includes('operationBusy')){externalRecording=false;recordingPhase='idle';busy=false;render();notice(errorText(e),true);}}finally{quickFinishing=false;}}
+function finishQuickRecording(){
+  returnToRecordings(true);
+  void importQuickRecordings(true);
+}
+
+// Updating a background save must not recreate a live waveform, a player or a form.
+function paintSaveLists(){
+  if(view==='archive'||(platform.mobile&&view==='history'&&!document.querySelector('#history-search:focus'))){
+    const scroller=document.querySelector<HTMLElement>('.record-list,.page-scroll'),top=scroller?.scrollTop||0;
+    render();
+    const next=document.querySelector<HTMLElement>('.record-list,.page-scroll');if(next)next.scrollTop=top;
+    return;
+  }
+  const list=document.querySelector<HTMLElement>('#history-results');
+  if(!list)return;
+  const container=list.closest('.home,.sidebar-body');
+  container?.querySelector('.save-status')?.remove();
+  list.insertAdjacentHTML('beforebegin',saveStatusHtml());
+  const link=container?.querySelector<HTMLButtonElement>('button.save-status');
+  if(link)link.onclick=()=>void changeView('archive');
+  if(!isCloudSource()){list.innerHTML=historyResults();bindRecordActions();}
+}
+
+let listRevision=0;
+async function refreshSavedLists(){
+  const revision=++listRevision;
+  try{
+    const entries=await call<Entry[]>('list_history');
+    if(revision!==listRevision)return;
+    history=sortHistory(entries);historyError='';
+  }catch(error){if(revision===listRevision)historyError=errorText(error);}
+  paintSaveLists();
+}
+
+async function syncSaves(){
+  if(preview||document.hidden)return;
+  try{
+    const finished=saves.apply(await call<SaveSnapshot>('recording_saves'));
+    if(!finished)return;
+    if(!saves.pending.length){
+      if(saveTimer)clearTimeout(saveTimer);
+      saveTimer=null;showSaving=false;
+    }else if(!showSaving&&!saveTimer){
+      saveTimer=setTimeout(()=>{saveTimer=null;showSaving=true;paintSaveLists();},400);
+    }
+    if(finished.length){
+      await refreshSavedLists();
+      const failures=finished.filter(item=>item.error||item.localOnly);
+      if(failures.length||loose.length||looseLoading){await refreshLoose(true);paintSaveLists();}
+      for(const item of failures){
+        const receipt=`save:${item.id}:${item.localOnly?'local':item.revision}`;
+        if(item.localOnly)void call('acknowledge_local_save',{id:item.id}).catch(()=>{});
+        if(operationHandled(receipt))continue;
+        markOperationHandled(receipt);
+        if(item.localOnly)notice(say('Запись осталась на устройстве. Не удалось поставить её в очередь загрузки.','Saved on this device. Could not queue the upload.'),true,{label:tr('Архив'),run:()=>void changeView('archive')});
+        else if(item.error&&!loose.some(file=>file.id===item.id))reportFailure(receipt,errorText(item.error));
+      }
+    }else if(showSaving)paintSaveLists();
+  }catch{/* An event missed while suspended is reconciled on the next foreground poll. */}
+}
+subscribe('recording-saves-changed',()=>{void syncSaves();}).catch(()=>{});
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)void syncSaves();});
+setInterval(()=>{if(!document.hidden&&saves.pending.length)void syncSaves();},2000);
 async function syncNativeRecording(afterControl=false){
-  if((document.hidden&&!afterControl)||platform.os!=='android'||((recordingPhase==='cancelling'||recordingControlPending)&&!afterControl))return;
+  if((document.hidden&&!afterControl)||platform.os!=='android'||((recordingPhase==='cancelling'||(recordingControlPending&&recordingPhase!=='stopping'))&&!afterControl))return;
   return recordingSnapshotPoll.read(()=>readNativeRecordingSnapshot(),afterControl);
 }
 async function readNativeRecordingSnapshot(){
@@ -1381,10 +1472,14 @@ async function readNativeRecordingSnapshot(){
       if(changed)render();
     }else if(busy&&recordingPhase==='idle')return;
     else if(externalRecording){
-      if(p.state==='finished'){recordingPhase='stopping';await finishQuickRecording();if(p.error)notice(errorText(p.error),true);}
+      if(p.state==='finished'){recordingPhase='stopping';finishQuickRecording();if(p.error)notice(errorText(p.error),true);}
       else{externalRecording=false;recordingPhase='idle';busy=false;render();if(p.error)notice(errorText(p.error),true);}
-    }else if(p.result&&nativeRecordingOrder.acceptResult(p.result)){await finishNativeRecording(p.result);}
-    else if(p.state==='error'&&recordingPhase!=='idle')await finishNativeRecording({error:p.error||'errors.recordingEmpty'});
+    }else if(p.result&&nativeRecordingOrder.acceptResult(p.result)){
+      if(recordingPhase!=='idle'&&['idle','cancelled','error'].includes(p.state)){recordingControlPending=false;resetRecorderUi();render();}
+      await finishNativeRecording(p.result);
+    }
+    else if(p.state==='error'&&recordingPhase!=='idle')await finishNativeRecording({path:p.path,stateRevision:p.stateRevision,error:p.error||'errors.recordingEmpty'});
+    else if(p.state==='idle'&&['stopping','recording','paused'].includes(recordingPhase))returnToRecordings(false);
     else if(['idle','cancelled'].includes(p.state)&&recordingPhase!=='idle'){resetRecorderUi();render();}
   }catch{/* A failed read cannot change the microphone's confirmed state. */}
 }
@@ -1394,7 +1489,14 @@ let lastNativePoll=0;setInterval(()=>{const now=performance.now();if(now-lastNat
 
 
 let importingQuick=false,quickImportFailed=false;
-async function importQuickRecordings(retry=false){if(retry)quickImportFailed=false;if(quickImportFailed||importingQuick||busy||platform.os!=='android')return;importingQuick=true;try{const entries=await call<Entry[]>('import_quick_recordings');if(entries.length){await refreshHistory();notice(currentLanguage()==='ru'?`Добавлено записей: ${entries.length}`:`Recordings added: ${entries.length}`);}}catch(e){if(!String(e).includes('operationBusy')){quickImportFailed=true;notice(`${sentence(errorText(e))} ${tr('Аудио сохранено в разделе «Архив».')}`,true);void refreshLoose();}}finally{importingQuick=false;}}
+async function importQuickRecordings(retry=false){
+  if(retry)quickImportFailed=false;
+  if(quickImportFailed||importingQuick||busy||platform.os!=='android')return;
+  importingQuick=true;
+  try{await call('import_quick_recordings');void syncSaves();}
+  catch(e){quickImportFailed=true;reportFailure('quick-scan',errorText(e));void refreshLoose();}
+  finally{importingQuick=false;}
+}
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)void importQuickRecordings(true);});
 
 setInterval(()=>{if(!document.hidden&&platform.os==='android')void importQuickRecordings();},5000);
@@ -1435,7 +1537,7 @@ const errorCode=(error:unknown)=>String(error instanceof Error?error.message:err
 // The file itself cannot be imported: retrying would fail the same way, so its copy is removed.
 const permanentImportError=(error:unknown)=>/^errors\.(audio\w*|recordMissing)$/.test(errorCode(error));
 async function importSharedAudio(){
-  if(importingShared||!sharedQueue.length||busy||restoring||nativeRecovery||pickingAudio||settingsSaving||recordingPhase!=='idle'||document.querySelector('dialog[open]'))return;
+  if(importingShared||!sharedQueue.length||busy||nativeRecovery||pickingAudio||settingsSaving||recordingPhase!=='idle'||document.querySelector('dialog[open]'))return;
   importingShared=true;
   try{
     // The same questions as choosing a file: unsaved text or settings are not dropped silently.
@@ -1470,6 +1572,17 @@ async function consumeNativeOperation(snapshot:OperationSnapshot,startup=false){
   const pending=observePendingOperation(snapshot);
   if(pending.terminal)return; // The original UI action now receives this result.
   if(operationHandled(snapshot.id)||recoveringOperation)return;
+  // Legacy saves shared the file-import snapshot. Its interruption alone says
+  // nothing about the WAV. The save queue and the Archive list are authoritative.
+  const capture=nativeCaptureGeneration;
+  if(snapshot.kind==='import'&&snapshot.state!=='running'&&!pending.matched){
+    markOperationHandled(snapshot.id);
+    if(nativeOperation?.id===snapshot.id){endOperation();render();}
+    if(snapshot.state==='interrupted')void refreshLoose(true).then(paintSaveLists);
+    else if(snapshot.state==='finished')void refreshSavedLists();
+    else if(snapshot.state!=='cancelled')reportFailure(snapshot.id,errorText(snapshot.error||'errors.operationFailed'));
+    return;
+  }
   if(snapshot.state==='running'){
     if(!pending.matched&&busy&&!nativeOperation)return;
     const changed=nativeOperation?.id!==snapshot.id;
@@ -1477,7 +1590,7 @@ async function consumeNativeOperation(snapshot:OperationSnapshot,startup=false){
     if(!pending.matched&&changed){
       recoveringOperation=true;
       try{
-        if(snapshot.recordId){const detail=await call<HistoryDetail>('get_history',{id:snapshot.recordId});resetPlayback();active=detail.entry;restoreConfiguration(active);text=detail.text;segments=detail.segments||[];resultSaved=Boolean(active.outputPath&&detail.text);}
+        if(snapshot.recordId){const detail=await call<HistoryDetail>('get_history',{id:snapshot.recordId});if(capture!==nativeCaptureGeneration){nativeOperation=null;return;}resetPlayback();active=detail.entry;restoreConfiguration(active);text=detail.text;segments=detail.segments||[];resultSaved=Boolean(active.outputPath&&detail.text);}
         if(snapshot.partial){text=snapshot.partial;segments=[];resultSaved=false;receivedPartial=true;}
         if(snapshot.kind==='transcribe')startReveal(text.length);
         beginOperation(snapshot.kind,errorText(snapshot.progress?.stage||`progress.${snapshot.kind}`));
@@ -1498,16 +1611,15 @@ async function consumeNativeOperation(snapshot:OperationSnapshot,startup=false){
     const imported=snapshot.kind==='import'&&snapshot.state==='finished'?snapshot.result as Entry:null;
     const id=imported?.id||snapshot.recordId;
     stopReveal();
-    if(id){const detail=await call<HistoryDetail>('get_history',{id});resetPlayback();active=detail.entry;restoreConfiguration(active);text=detail.text;segments=detail.segments||[];resultSaved=Boolean(active.outputPath&&detail.text);previousResult=null;view='work';outputTab=snapshot.kind==='postprocess'?'results':'transcript';}
+    if(id){const detail=await call<HistoryDetail>('get_history',{id});if(capture!==nativeCaptureGeneration){nativeOperation=null;return;}resetPlayback();active=detail.entry;restoreConfiguration(active);text=detail.text;segments=detail.segments||[];resultSaved=Boolean(active.outputPath&&detail.text);previousResult=null;view='work';outputTab=snapshot.kind==='postprocess'?'results':'transcript';}
     if(imported)pendingRecording=null;
     restorePostprocessActivity(null,false);endOperation();
     await refreshHistory();markOperationHandled(snapshot.id);
     if(snapshot.resumable&&id)resume={id,...snapshot.resumable} as CloudResume&{id:string};
     const retryable=snapshot.kind==='transcribe'&&id&&snapshot.state!=='finished'&&snapshot.state!=='cancelled';
-    if(snapshot.kind==='import'&&snapshot.state==='interrupted'){await refreshLoose();notice(tr('Сохранение записи прервалось. Аудио не потеряно — оно в разделе «Архив».'),true);return;}
     notice(snapshot.state==='finished'?tr(snapshot.kind==='import'?'Запись сохранена':snapshot.kind==='postprocess'?'Результат сохранён':'Готово'):`${errorText(snapshot.error||'errors.operationInterrupted')}${snapshot.resumable?` ${tr('Готово частей:')} ${snapshot.resumable.done}/${snapshot.resumable.total}. ${tr('Расшифровку можно продолжить.')}`:''}`,snapshot.state!=='finished'&&snapshot.state!=='cancelled',retryable?{label:tr(snapshot.resumable?'Продолжить':'Повторить'),run:()=>{void (async()=>{if(active?.id!==id)await loadHistory(id!);if(active?.id===id&&view==='work')await run();})();}}:undefined);
     if(snapshot.state==='finished'&&snapshot.kind==='transcribe'&&active?.id===id){const warning=incompleteNotice(active);if(warning)notice(warning,true);}
-  }catch(error){notice(errorText(error),true);}finally{recoveringOperation=false;}
+  }catch(error){if(String(error).includes('recordMissing'))markOperationHandled(snapshot.id);reportFailure(snapshot.id,errorText(error));}finally{recoveringOperation=false;}
 }
 async function syncNativeOperation(){
   if(preview||operationPolling||document.hidden||platform.os!=='android')return;

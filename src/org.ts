@@ -159,6 +159,12 @@ function simulateUpload(clientId:string){
 // ---------------------------------------------------------------- state
 export function connections(){return state.connections;}
 export function hasOrganizations(){return state.connections.some(connection=>connection.organizations.length>0);}
+// Select the list once at stop. A delayed save must never switch tabs or open a detail.
+export function showRecordingDestination(local=false){
+  const target=local?null:state.settings.destination;
+  setSource(target?libraryKey(target.connectionId,target.organizationId):'local');
+  if(target)void loadLibrary(target.connectionId,target.organizationId,false);
+}
 export function destination(){return state.settings.destination;}
 export function isCloudSource(){return source!=='local'&&cloudSource()!==null;}
 function cloudSource(){

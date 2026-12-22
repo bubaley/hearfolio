@@ -86,6 +86,7 @@ impl Drop for Session {
             .is_ok_and(|paths| paths.contains(&self.path))
         {
             let _ = fs::remove_file(&self.path);
+            crate::saves::forget_source(&self.path);
         }
     }
 }
@@ -98,40 +99,6 @@ static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 static NATIVE_LIFECYCLE: Mutex<()> = Mutex::new(());
 
 static FINISHED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
-
-// A stopped native recording the interface is importing right now, and since
-// when. Recovery leaves it alone only for a while: if the WebView dies between
-// stop and import, the claim expires and recovery archives the audio itself.
-#[cfg(any(target_os = "android", test))]
-static FOREGROUND: LazyLock<Mutex<std::collections::HashMap<PathBuf, std::time::Instant>>> =
-    LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
-#[cfg(any(target_os = "android", test))]
-const FOREGROUND_GRACE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
-#[cfg(any(target_os = "android", test))]
-fn claim_foreground(path: &Path) {
-    if let Ok(mut claims) = FOREGROUND.lock() {
-        claims.insert(path.to_path_buf(), std::time::Instant::now());
-    }
-}
-#[cfg(any(target_os = "android", test))]
-fn claim_alive(claimed: Option<std::time::Instant>, now: std::time::Instant) -> bool {
-    claimed.is_some_and(|at| now.saturating_duration_since(at) < FOREGROUND_GRACE)
-}
-#[cfg(any(target_os = "android", test))]
-fn foreground_owned(path: &Path) -> bool {
-    let now = std::time::Instant::now();
-    let Ok(mut claims) = FOREGROUND.lock() else {
-        return false;
-    };
-    claims.retain(|_, at| claim_alive(Some(*at), now));
-    claim_alive(claims.get(path).copied(), now)
-}
-#[cfg(any(target_os = "android", test))]
-fn release_foreground(path: &Path) {
-    if let Ok(mut claims) = FOREGROUND.lock() {
-        claims.remove(path);
-    }
-}
 
 fn create_writer(path: &Path, sample_rate: u32) -> Result<Writer, String> {
     if !(8000..=192000).contains(&sample_rate) {
@@ -376,6 +343,7 @@ pub async fn start_audio_recording(
         // references it; the WAV itself does not exist until native capture.
         #[cfg(target_os = "android")]
         let path = validated_native_path(&path, &directory).ok_or("errors.recordingStart")?;
+        let mut session = SESSION.lock().map_err(|_| "errors.recordingStart")?;
         let writer = if cfg!(target_os = "android") {
             None
         } else {
@@ -384,11 +352,16 @@ pub async fn start_audio_recording(
                 sample_rate.ok_or("errors.recordingStart")?,
             )?)
         };
-        *SESSION.lock().map_err(|_| "errors.recordingStart")? = Some(Session {
+        *session = Some(Session {
             path: path.clone(),
             writer,
             _job: job,
         });
+        if let Err(error) = crate::saves::remember_destination(&path) {
+            session.take();
+            return Err(error);
+        }
+        drop(session);
         #[cfg(target_os = "android")]
         monitor(app.clone(), path.clone());
         #[cfg(target_os = "android")]
@@ -498,7 +471,7 @@ fn repair_wav(path: &Path) -> Option<u64> {
     Some(data)
 }
 
-fn recording_name(path: &Path) -> String {
+pub(crate) fn recording_name(path: &Path) -> String {
     let extension = path
         .extension()
         .and_then(|extension| extension.to_str())
@@ -510,24 +483,33 @@ fn recording_name(path: &Path) -> String {
 /// repaired (periodic flushes keep at most ~2 s unaccounted) and they are
 /// registered as finished so they can be archived or discarded.
 #[tauri::command]
-pub async fn recover_audio_recordings() -> Result<Vec<AudioSelection>, String> {
-    tauri::async_runtime::spawn_blocking(|| {
+pub async fn recover_audio_recordings(app: tauri::AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
         if cfg!(target_os = "android") {
-            return Ok(vec![]);
+            return Ok(());
         }
         let directory = crate::base()?.join("temp");
-        let active = SESSION
-            .lock()
-            .map_err(|_| "errors.recordingUnavailable")?
-            .as_ref()
-            .map(|session| session.path.clone());
-        recover_in(&directory, active.as_ref())
+        for selection in recover_in(&directory)? {
+            crate::saves::enqueue(
+                &app,
+                Path::new(&selection.path),
+                selection.name,
+                None,
+                false,
+                None,
+            )?;
+        }
+        Ok(())
     })
     .await
     .map_err(|_| "errors.recordingUnavailable".to_owned())?
 }
-fn recover_in(directory: &Path, active: Option<&PathBuf>) -> Result<Vec<AudioSelection>, String> {
+fn recover_in(directory: &Path) -> Result<Vec<AudioSelection>, String> {
     let mut found = Vec::new();
+    // Take the candidate list and the active identity together with start().
+    // No disk repairs or encodes run under the session lock.
+    let session = SESSION.lock().map_err(|_| "errors.recordingUnavailable")?;
+    let active = session.as_ref().map(|session| session.path.clone());
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(found),
@@ -539,9 +521,12 @@ fn recover_in(directory: &Path, active: Option<&PathBuf>) -> Result<Vec<AudioSel
             return Err("errors.recordingUnavailable".into());
         }
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if Some(&path) == active || native_recording_id(&path).is_none() {
+    let candidates: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
+    drop(session);
+    for path in candidates {
+        if Some(&path) == active.as_ref()
+            || native_recording_id(&path).is_none_or(|id| crate::saves::contains(&id))
+        {
             continue;
         }
         let registered = FINISHED
@@ -574,6 +559,7 @@ fn recover_in(directory: &Path, active: Option<&PathBuf>) -> Result<Vec<AudioSel
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LooseRecording {
+    id: String,
     path: String,
     size_bytes: u64,
     created_at: u64,
@@ -618,15 +604,16 @@ fn loose_recording_paths(app: &tauri::AppHandle) -> Result<Vec<PathBuf>, String>
         if recording || !entry.file_type().is_ok_and(|kind| kind.is_file()) {
             continue;
         }
-        if native_recording_id(&path).is_some_and(|id| !archived.contains(&id)) {
+        if native_recording_id(&path)
+            .is_some_and(|id| !archived.contains(&id) && !crate::saves::contains(&id))
+        {
             found.push(path);
         }
     }
     #[cfg(target_os = "android")]
     {
-        let pending: serde_json::Value = app
-            .state::<tauri_plugin_recording::Recording<tauri::Wry>>()
-            .invoke("quickRecordings", serde_json::json!({}))?;
+        let pending: serde_json::Value =
+            native_call(app, "quickRecordings", serde_json::json!({}))?;
         for path in pending["paths"]
             .as_array()
             .into_iter()
@@ -634,7 +621,9 @@ fn loose_recording_paths(app: &tauri::AppHandle) -> Result<Vec<PathBuf>, String>
             .filter_map(|path| path.as_str())
         {
             let path = PathBuf::from(path);
-            if quick_recording_id(&path).is_ok_and(|id| !archived.contains(&id)) {
+            if quick_recording_id(&path)
+                .is_ok_and(|id| !archived.contains(&id) && !crate::saves::contains(&id))
+            {
                 found.push(path);
             }
         }
@@ -666,6 +655,7 @@ pub async fn list_loose_recordings(app: tauri::AppHandle) -> Result<Vec<LooseRec
                     .ok()?
                     .as_millis() as u64;
                 Some(LooseRecording {
+                    id: source_id(&path)?,
                     duration_seconds: crate::audio::duration(&path)
                         .or_else(|| crate::platform::native_audio_duration(&app, &path)),
                     path: path.to_string_lossy().into_owned(),
@@ -682,10 +672,17 @@ pub async fn list_loose_recordings(app: tauri::AppHandle) -> Result<Vec<LooseRec
 /// Registers a loose recording as finished so `import_audio` compacts it,
 /// keeps it on failure and removes the source once archived.
 #[tauri::command]
-pub async fn adopt_loose_recording(app: tauri::AppHandle, path: String) -> Result<(), String> {
+pub async fn adopt_loose_recording(
+    app: tauri::AppHandle,
+    path: String,
+    retry_name: Option<String>,
+) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _job = JobGuard::acquire("import")?;
         let path = loose_recording(&app, &path)?;
+        if let Some(name) = retry_name {
+            return crate::saves::retry(&app, &path, name);
+        }
         FINISHED
             .lock()
             .map_err(|_| "errors.recordingUnavailable")?
@@ -702,7 +699,11 @@ pub(crate) fn is_recording_source(path: &Path) -> bool {
 }
 
 #[tauri::command]
-pub async fn stop_audio_recording(app: tauri::AppHandle) -> Result<AudioSelection, String> {
+pub async fn stop_audio_recording(
+    app: tauri::AppHandle,
+    name: Option<String>,
+    configuration: Option<crate::cloud::RecognitionConfig>,
+) -> Result<AudioSelection, String> {
     tauri::async_runtime::spawn_blocking(move || {
         #[cfg(target_os = "android")]
         let _lifecycle = NATIVE_LIFECYCLE
@@ -722,20 +723,21 @@ pub async fn stop_audio_recording(app: tauri::AppHandle) -> Result<AudioSelectio
         #[cfg(not(target_os = "android"))]
         let mut session = active.take().ok_or("errors.recordingUnavailable")?;
         drop(active);
-        #[cfg(not(target_os = "android"))]
-        let _ = app;
         let path = session.path.clone();
+        if session
+            .writer
+            .as_ref()
+            .is_some_and(|capture| capture.frames() == 0)
+        {
+            // Dropping the unregistered session removes the empty file.
+            return Err("errors.recordingEmpty".into());
+        }
+        // Protect captured audio before any fallible header or metadata work.
+        FINISHED
+            .lock()
+            .map_err(|_| "errors.recordingStop")?
+            .insert(path.clone());
         if let Some(capture) = session.writer.take() {
-            if capture.frames() == 0 {
-                // Dropping the unregistered session removes the empty file.
-                return Err("errors.recordingEmpty".into());
-            }
-            // Register before finalizing: a failed header write must never let
-            // Session::drop delete captured audio. Repair the header instead.
-            FINISHED
-                .lock()
-                .map_err(|_| "errors.recordingStop")?
-                .insert(path.clone());
             if capture.finalize().is_err() && repair_wav(&path).is_none() {
                 return Err("errors.recordingStop".into());
             }
@@ -750,13 +752,12 @@ pub async fn stop_audio_recording(app: tauri::AppHandle) -> Result<AudioSelectio
             }
             return Err("errors.recordingEmpty".into());
         }
-        FINISHED
-            .lock()
-            .map_err(|_| "errors.recordingStop")?
-            .insert(path.clone());
-        // The interface imports it next; recovery waits for that (see FOREGROUND).
+        // The worker can outlive both this invoke and the recording session.
+        // Transfer ownership before the microphone guard is released.
+        crate::saves::enqueue(&app, &path, name, configuration, true, None)?;
+        drop(session);
         #[cfg(target_os = "android")]
-        claim_foreground(&path);
+        acknowledge_closed(&app, &path);
         Ok(AudioSelection {
             name: Some(recording_name(&path)),
             path: path.to_string_lossy().into_owned(),
@@ -814,12 +815,16 @@ fn discard(path: &Path) -> Result<(), String> {
             Err(_) => return Err("errors.recordingDiscard".into()),
         }
         paths.remove(path);
+        crate::saves::forget_source(path);
     }
     Ok(())
 }
 #[tauri::command]
 pub fn discard_audio_recording(path: String) -> Result<(), String> {
     let _job = JobGuard::acquire("archive")?;
+    if source_id(Path::new(&path)).is_some_and(|id| crate::saves::contains(&id)) {
+        return Err("errors.operationBusy".into());
+    }
     discard(Path::new(&path))
 }
 
@@ -945,7 +950,7 @@ mod tests {
         fs::write(&junk, b"not a wav").unwrap();
         let other = temp.join("other.wav");
         fs::write(&other, b"x").unwrap();
-        let found = recover_in(&temp, None).unwrap();
+        let found = recover_in(&temp).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(Path::new(&found[0].path), path);
         let reader = hound::WavReader::open(&path).unwrap();
@@ -954,10 +959,8 @@ mod tests {
         // A failed import never calls imported(): the file is still there.
         assert!(path.is_file() && junk.is_file() && other.is_file());
         // Recovery is idempotent.
-        assert_eq!(recover_in(&temp, None).unwrap().len(), 1);
-        assert!(recover_in(&directory.join("missing"), None)
-            .unwrap()
-            .is_empty());
+        assert_eq!(recover_in(&temp).unwrap().len(), 1);
+        assert!(recover_in(&directory.join("missing")).unwrap().is_empty());
         imported(&path);
         assert!(!path.exists());
         fs::remove_dir_all(directory).unwrap();
@@ -1105,27 +1108,12 @@ fn monitor(app: tauri::AppHandle, path: PathBuf) {
                     }
                 });
                 if let Some(session) = session {
-                    // Preserve the source on a failed archive import.
-                    if let Ok(mut paths) = FINISHED.lock() {
-                        paths.insert(path.clone());
-                    }
-                    let payload = archive_native_recording(
-                        &app,
-                        &path,
-                        status["error"].as_str(),
-                        &status["stateRevision"],
-                    );
+                    let result =
+                        queue_closed(&app, &path, None, None, true, status["error"].as_str());
                     drop(session);
-                    store_recording_result(&payload);
-                    if payload["entry"].is_object() {
-                        let _ = native_call::<()>(
-                            &app,
-                            "acknowledgeRecording",
-                            serde_json::json!({"path":path}),
-                        );
+                    if result.is_ok() {
+                        acknowledge_closed(&app, &path);
                     }
-                    let _ = app.emit("recording-native-finished", payload);
-                    let _ = fs::remove_file(format!("{}.state.json", path.to_string_lossy()));
                 }
                 break;
             }
@@ -1177,48 +1165,26 @@ pub async fn recording_activity_snapshot(
                 let mut session=SESSION.lock().map_err(|_|"errors.recordingStop")?;
                 take_terminal_session(&mut session,terminal_state,path)
             } else { None };
-            if let Some(session)=terminal_session {
-                let path=session.path.clone();
-                if terminal_state=="finished" || (terminal_state=="error" && path.exists()) {
-                    FINISHED.lock().map_err(|_|"errors.recordingStop")?.insert(path.clone());
+            if let Some(session) = &terminal_session {
+                if terminal_state != "cancelled" {
+                    FINISHED.lock().map_err(|_|"errors.recordingStop")?.insert(session.path.clone());
                 }
-                let payload=if terminal_state=="finished" {
-                    archive_native_recording(&app,&path,status["error"].as_str(),&status["stateRevision"])
-                } else {
-                    serde_json::json!({"path":path,"stateRevision":status["stateRevision"],"error":status["error"].as_str().unwrap_or("errors.recordingInterrupted"),"selection":if path.exists(){Some(serde_json::json!({"path":path,"name":"Recording.wav"}))}else{None}})
-                };
-                let success=payload["entry"].is_object();
-                store_recording_result(&payload);drop(session);
-                if success { native_call::<()>(&app,"acknowledgeRecording",serde_json::json!({"path":path}))?;status["state"]=serde_json::json!("idle"); }
-            } else if status["state"]=="finished" && status["quick"]!=true {
-                // Recover a completed service recording after process recreation.
-                // A foreground import may already own this completed result.
-                // Keep returning the authoritative snapshot while it finishes.
-                if let (Ok(_job),Some(path))=(JobGuard::acquire("import"),terminal_path) {
-                    if let Some(file)=validated_native_path(&path,&crate::base()?.join("temp")) {
-                        match recovery_action(file.exists(),foreground_owned(&file)) {
-                            // Nothing is left to recover: a foreground import archived the
-                            // audio (an organization upload may since have taken it out of
-                            // local history) or the user discarded it. Archiving the missing
-                            // file again failed on every poll and was never acknowledged.
-                            Recovery::Acknowledge => {
-                                if native_call::<()>(&app,"acknowledgeRecording",serde_json::json!({"path":path})).is_ok() { status["state"]=serde_json::json!("idle"); }
-                            }
-                            // A foreground stop owns this file for a few minutes: the interface
-                            // imports it. A failed import releases the service (the audio stays
-                            // among unprocessed records); a claim nobody settles expires.
-                            Recovery::Foreground => {}
-                            Recovery::Archive => {
-                                FINISHED.lock().map_err(|_|"errors.recordingStop")?.insert(file.clone());
-                                // A failed attempt is shown with the audio to save again; it is
-                                // not repeated on every poll, only after the claim expires.
-                                claim_foreground(&file);
-                                let payload=archive_native_recording(&app,&file,status["error"].as_str(),&status["stateRevision"]);
-                                let success=payload["entry"].is_object();store_recording_result(&payload);
-                                if success { native_call::<()>(&app,"acknowledgeRecording",serde_json::json!({"path":file}))?;status["state"]=serde_json::json!("idle"); }
-                            }
-                        }
+            }
+            if terminal_state == "finished" && status["quick"] != true {
+                if let Some(path) = terminal_path.and_then(|path| validated_native_path(&path, &crate::base().ok()?.join("temp"))) {
+                    // A recreated process may only use the destination in the
+                    // durable intent. Never redirect orphan audio to today's account.
+                    if path.is_file() {
+                        let confirmed = terminal_session.is_some() || status["interrupted"] != true;
+                        queue_closed(&app, &path, None, None, confirmed, status["error"].as_str())?;
                     }
+                    acknowledge_closed(&app, &path);
+                    status["state"] = serde_json::json!("idle");
+                }
+            } else if let Some(session) = terminal_session {
+                let path=session.path.clone();
+                if terminal_state == "error" {
+                    store_recording_result(&serde_json::json!({"path":path,"stateRevision":status["stateRevision"],"error":status["error"].as_str().unwrap_or("errors.recordingInterrupted"),"selection":if path.exists(){Some(serde_json::json!({"path":path,"name":"Recording.wav"}))}else{None}}));
                 }
             }
             let result=LAST_RESULT.lock().map_err(|_|"errors.recordingStop")?.clone().or_else(||fs::read(crate::base().ok()?.join("recording-result.json")).ok().and_then(|b|serde_json::from_slice(&b).ok()));
@@ -1231,57 +1197,41 @@ pub async fn recording_activity_snapshot(
     }).await.map_err(|_| "errors.operationFailed".to_owned())?
 }
 
-/// What a poll does with a `finished` native recording that no session owns.
-#[cfg(any(target_os = "android", test))]
-#[derive(Debug, PartialEq, Eq)]
-enum Recovery {
-    Acknowledge,
-    Foreground,
-    Archive,
-}
-#[cfg(any(target_os = "android", test))]
-fn recovery_action(exists: bool, foreground: bool) -> Recovery {
-    if !exists {
-        Recovery::Acknowledge
-    } else if foreground {
-        Recovery::Foreground
-    } else {
-        Recovery::Archive
-    }
+// Only closed files enter FINISHED. Never hold the microphone lock across
+// encoding or a bridge acknowledgement. Kotlin validates the exact owner.
+pub(crate) fn register_closed(path: &Path) -> Result<(), String> {
+    FINISHED
+        .lock()
+        .map_err(|_| "errors.recordingStop")?
+        .insert(path.to_owned());
+    Ok(())
 }
 
-/// The interface's import of a stopped native recording ended. The service
-/// keeps a stopped recording `finished` until Rust says so; without this the
-/// next poll found it again and re-archived it. Either way the service may
-/// forget it: on success the archive holds the audio, on failure the file stays
-/// in temp and Archive lists it among unprocessed records (retry, export,
-/// delete) instead of recovery retrying it behind the user's back.
+pub(crate) fn queue_closed(
+    app: &tauri::AppHandle,
+    path: &Path,
+    name: Option<String>,
+    configuration: Option<crate::cloud::RecognitionConfig>,
+    use_destination: bool,
+    warning: Option<&str>,
+) -> Result<(), String> {
+    register_closed(path)?;
+    crate::saves::enqueue(app, path, name, configuration, use_destination, warning)
+}
+
 #[cfg(target_os = "android")]
-pub(crate) fn settle_foreground_import(app: &tauri::AppHandle, source: &Path) {
-    if native_recording_id(source).is_none() {
-        return;
-    }
-    release_foreground(source);
-    let Ok(_lifecycle) = NATIVE_LIFECYCLE.lock() else {
-        return;
-    };
-    let Ok(status) =
-        native_call::<serde_json::Value>(app, "recordingStatus", serde_json::json!({}))
-    else {
-        return;
-    };
-    let ours = status["path"]
-        .as_str()
-        .filter(|path| Path::new(path).file_name() == source.file_name());
-    if status["state"] == "finished" && status["quick"] != true {
-        if let Some(path) = ours {
-            let _ = native_call::<()>(
-                app,
-                "acknowledgeRecording",
-                serde_json::json!({"path":path}),
-            );
-        }
-    }
+fn acknowledge_closed(app: &tauri::AppHandle, path: &Path) {
+    let (app, path) = (app.clone(), path.to_owned());
+    tauri::async_runtime::spawn(async move {
+        let _ = app
+            .state::<tauri_plugin_recording::Recording<tauri::Wry>>()
+            .run_async::<()>("acknowledgeRecording", serde_json::json!({"path":path}))
+            .await;
+    });
+}
+
+pub(crate) fn source_id(path: &Path) -> Option<String> {
+    native_recording_id(path).or_else(|| quick_recording_id(path).ok())
 }
 
 // A stable private filename makes import idempotent if the process exits after
@@ -1304,69 +1254,25 @@ fn quick_recording_id(path: &Path) -> Result<String, String> {
         .ok_or("Invalid quick recording name")?;
     Ok(format!("hearing-quick-{uuid}"))
 }
-#[cfg(target_os = "android")]
-fn import_quick_recording(
-    app: &tauri::AppHandle,
-    path: &str,
-) -> Result<crate::records::HistoryEntry, String> {
-    let source = Path::new(path);
-    let id = quick_recording_id(source)?;
-    let existing = {
-        let _lock = crate::history_lock()?;
-        crate::read_history_at(&crate::base()?)?
-            .into_iter()
-            .find(|e| e.id == id)
-    };
-    let entry = if let Some(entry) = existing {
-        // Never discard the source if the archived copy is missing or damaged.
-        if !crate::compact::archived_matches(source, Path::new(&entry.input_path))? {
-            return Err("errors.audioRead".into());
-        }
-        entry
-    } else {
-        let configuration = crate::cloud::load()?.last_configuration;
-        crate::import_audio_with_id(
-            app,
-            path.into(),
-            Some(format!("Recording-{}.wav", crate::clock())),
-            configuration,
-            Some(id),
-        )?
-    };
-    fs::remove_file(source).map_err(|e| format!("errors.audioRead|{e}"))?;
-    Ok(entry)
-}
 #[tauri::command]
-pub async fn import_quick_recordings(
-    app: tauri::AppHandle,
-) -> Result<Vec<crate::records::HistoryEntry>, String> {
+pub async fn import_quick_recordings(app: tauri::AppHandle) -> Result<(), String> {
     #[cfg(target_os = "android")]
     {
-        let job = JobGuard::acquire("import")?;
         tauri::async_runtime::spawn_blocking(move || {
-            let _job = job;
-            let pending: serde_json::Value = app
-                .state::<tauri_plugin_recording::Recording<tauri::Wry>>()
-                .invoke("quickRecordings", serde_json::json!({}))?;
-            let mut imported = Vec::new();
-            let mut failure = None;
+            let pending: serde_json::Value =
+                native_call(&app, "quickRecordings", serde_json::json!({}))?;
             for path in pending["paths"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .filter_map(|p| p.as_str())
             {
-                // One damaged file must not hold back the rest; it stays in
-                // the archive screen's unprocessed list for retry or export.
-                match import_quick_recording(&app, path) {
-                    Ok(entry) => imported.push(entry),
-                    Err(error) => failure = failure.or(Some(error)),
+                let path = Path::new(path);
+                if quick_recording_id(path).is_ok() {
+                    queue_closed(&app, path, None, None, false, None)?;
                 }
             }
-            match failure {
-                Some(error) if imported.is_empty() => Err(error),
-                _ => Ok(imported),
-            }
+            Ok(())
         })
         .await
         .map_err(|_| "errors.operationFailed".to_owned())?
@@ -1374,34 +1280,12 @@ pub async fn import_quick_recordings(
     #[cfg(not(target_os = "android"))]
     {
         let _ = app;
-        Ok(vec![])
+        Ok(())
     }
 }
 #[cfg(test)]
 mod quick_tests {
     use super::*;
-    #[test]
-    fn finished_recording_is_archived_once_and_never_retried_after_it_is_gone() {
-        // Imported (or moved to an organization upload) and discarded audio is gone: acknowledge.
-        assert_eq!(recovery_action(false, true), Recovery::Acknowledge);
-        assert_eq!(recovery_action(false, false), Recovery::Acknowledge);
-        // A foreground stop owns it until its import ends.
-        assert_eq!(recovery_action(true, true), Recovery::Foreground);
-        // Left behind by a previous process: recover it.
-        assert_eq!(recovery_action(true, false), Recovery::Archive);
-    }
-    #[test]
-    fn a_foreground_claim_expires_when_nobody_settles_it() {
-        let now = std::time::Instant::now();
-        assert!(claim_alive(Some(now), now));
-        assert!(!claim_alive(None, now));
-        assert!(!claim_alive(Some(now), now + FOREGROUND_GRACE));
-        let path = PathBuf::from("/tmp/hearfolio-claim-test.wav");
-        claim_foreground(&path);
-        assert!(foreground_owned(&path));
-        release_foreground(&path);
-        assert!(!foreground_owned(&path));
-    }
     #[test]
     fn quick_recording_ids_survive_retries_and_reject_unfinished_or_foreign_files() {
         let uuid = uuid::Uuid::new_v4();
@@ -1439,7 +1323,9 @@ pub async fn recording_quick_control(
     if !["stop", "cancel", "pause", "resume"].contains(&action.as_str()) {
         return Err("errors.recordingUnavailable".into());
     }
-    tauri::async_runtime::spawn_blocking(move || {
+    let stop = action == "stop";
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
         #[cfg(target_os = "android")]
         {
             let _lifecycle = NATIVE_LIFECYCLE
@@ -1468,14 +1354,18 @@ pub async fn recording_quick_control(
         }
     })
     .await
-    .map_err(|_| "errors.operationFailed".to_owned())?
+    .map_err(|_| "errors.operationFailed".to_owned())??;
+    if stop {
+        import_quick_recordings(handle).await?;
+    }
+    Ok(())
 }
 
 // Stable native recording IDs prevent duplicate history entries when a process
 // exits after archiving but before acknowledging/deleting the source.
 pub(crate) fn allocated_recording_id(path: &Path) -> Option<String> {
     if FINISHED.lock().ok()?.contains(path) {
-        native_recording_id(path)
+        source_id(path)
     } else {
         None
     }
@@ -1493,49 +1383,6 @@ pub(crate) fn native_recording_id(path: &Path) -> Option<String> {
         return None;
     }
     Some(format!("hearing-recording-{value}"))
-}
-#[cfg(target_os = "android")]
-fn archive_native_recording(
-    app: &tauri::AppHandle,
-    path: &Path,
-    warning: Option<&str>,
-    state_revision: &serde_json::Value,
-) -> serde_json::Value {
-    let result = (|| {
-        let id = native_recording_id(path).ok_or("errors.recordingStop")?;
-        let existing = {
-            let _lock = crate::history_lock()?;
-            crate::read_history_at(&crate::base()?)?
-                .into_iter()
-                .find(|e| e.id == id)
-        };
-        if let Some(entry) = existing {
-            if !Path::new(&entry.input_path).is_file()
-                || (path.exists()
-                    && !crate::compact::archived_matches(path, Path::new(&entry.input_path))?)
-            {
-                return Err("errors.recordingStop".into());
-            }
-            imported(path);
-            return Ok(entry);
-        }
-        let configuration = crate::cloud::load()?.last_configuration;
-        crate::import_audio_with_id(
-            app,
-            path.to_string_lossy().into_owned(),
-            Some(format!("Recording-{}.wav", crate::clock())),
-            configuration,
-            Some(id),
-        )
-    })();
-    match result {
-        Ok(entry) => {
-            serde_json::json!({"path":path,"stateRevision":state_revision,"entry":entry,"warning":warning,"error":warning})
-        }
-        Err(error) => {
-            serde_json::json!({"path":path,"stateRevision":state_revision,"error":error,"warning":warning,"selection":{"path":path,"name":"Recording.wav"}})
-        }
-    }
 }
 #[cfg(target_os = "android")]
 fn store_recording_result(payload: &serde_json::Value) {
